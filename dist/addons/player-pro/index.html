@@ -2648,7 +2648,7 @@
             dom.iconPlay.style.display = 'none';
             dom.iconPause.style.display = 'block';
             resetIdleTimer();
-            if (!state.wpLocked && state.wpPhase === 'playing' && window.parent && window.parent !== window) {
+            if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
                 try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'play', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
             }
         });
@@ -2657,13 +2657,13 @@
             dom.iconPlay.style.display = 'block';
             dom.iconPause.style.display = 'none';
             resetIdleTimer();
-            if (!state.wpLocked && state.wpPhase === 'playing' && window.parent && window.parent !== window) {
+            if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
                 try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'pause', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
             }
         });
 
         dom.video.addEventListener('seeked', () => {
-            if (!state.wpLocked && state.wpPhase === 'playing' && window.parent && window.parent !== window) {
+            if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
                 try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'seek', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
             }
         });
@@ -5358,27 +5358,38 @@
         window.addEventListener('message', (event) => {
             const msg = event.data;
             if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'anirium:watch-party:sync' && state.wpLocked && dom.video) {
-                const targetPos = Number(msg.positionSeconds || 0);
+            if (msg.type === 'anirium:watch-party:sync' && dom.video) {
+                if (typeof msg.controlsLocked === 'boolean') {
+                    state.wpLocked = msg.controlsLocked;
+                }
+                if (msg.phase) {
+                    state.wpPhase = String(msg.phase);
+                }
+                applyWatchPartyRoomMode();
+                const isSyncHold = state.wpPhase === 'stabilizing' || state.wpPhase === 'overtime';
+                const targetPos = Number(msg.positionSeconds ?? 0);
+                state.wpSuppressLeaderControlUntil = Date.now() + 900;
                 if (Number.isFinite(targetPos) && Math.abs((dom.video.currentTime || 0) - targetPos) > 1.2) {
                     try { dom.video.currentTime = targetPos; } catch {}
                 }
-                if (msg.status === 'paused' && !dom.video.paused) {
-                    dom.video.pause();
-                } else if (msg.status === 'playing' && state.wpPhase === 'playing' && dom.video.paused) {
+                if (isSyncHold || msg.status === 'paused' || msg.isPlaying === false) {
+                    if (!dom.video.paused) {
+                        dom.video.pause();
+                    }
+                } else if ((msg.status === 'playing' || msg.isPlaying === true) && !isSyncHold && dom.video.paused) {
                     ensureWatchPartyAutoplay();
                 }
                 return;
             }
             if (msg.type === 'anirium:wp:state') {
-                const prevPhase = state.wpPhase;
                 state.wpLocked = Boolean(msg.locked);
                 state.wpPhase = String(msg.phase || '');
                 applyWatchPartyRoomMode();
-                if (state.wpLocked && state.wpPhase === 'playing' && dom.video) {
-                    if (prevPhase === 'stabilizing') {
-                        try { dom.video.currentTime = 0; } catch {}
-                    }
+                if ((state.wpPhase === 'stabilizing' || state.wpPhase === 'overtime') && dom.video && !dom.video.paused) {
+                    state.wpSuppressLeaderControlUntil = Date.now() + 900;
+                    dom.video.pause();
+                } else if (state.wpPhase === 'playing' && dom.video && dom.video.paused) {
+                    state.wpSuppressLeaderControlUntil = Date.now() + 900;
                     ensureWatchPartyAutoplay();
                 }
             } else if (msg.type === 'anirium:core:init-player') {
