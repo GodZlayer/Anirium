@@ -4962,26 +4962,90 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 }
             };
 
+            let roomSocket = null;
+            let lastAppliedSeq = 0;
+
             const connectRoomSse = (code) => {
                 if (roomEventSource) { roomEventSource.close(); roomEventSource = null; }
+                if (roomSocket) { try { roomSocket.close(); } catch (_) {} roomSocket = null; }
+                lastAppliedSeq = 0;
+
+                const applyIncomingRoom = (incomingRoom) => {
+                    if (!incomingRoom) return;
+                    const seq = Number(incomingRoom.seq || incomingRoom.serverTimeMs || 0);
+                    if (seq > 0 && seq < lastAppliedSeq) return;
+                    if (seq > 0) lastAppliedSeq = seq;
+
+                    const prevEp = activeRoom?.episodeId || activeRoom?.episode_id;
+                    const currentUserId = Number(window.__aniriumUserId || {{ auth()->id() ?? 0 }});
+                    const derivedLeader = incomingRoom.leaderUserId != null && currentUserId > 0
+                        ? Number(incomingRoom.leaderUserId) === currentUserId
+                        : (activeRoom ? Boolean(activeRoom.isLeader) : Boolean(incomingRoom.isLeader));
+                    activeRoom = { ...incomingRoom, isLeader: derivedLeader };
+                    renderRoomPhaseUI(activeRoom);
+                    const nextEp = activeRoom.episodeId || activeRoom.episode_id;
+                    if (!activeRoom.isLeader && nextEp && nextEp !== prevEp) {
+                        mountTheaterPlayer(activeRoom);
+                    }
+                    const isSyncHold = activeRoom.phase === 'stabilizing' || activeRoom.phase === 'overtime';
+                    if (!activeRoom.isLeader || isSyncHold) {
+                        applyRemotePlayback(activeRoom);
+                    }
+                };
+
+                // 1. WebSocket primário (Laravel Reverb via /app) com fallback automático para SSE
+                const reverbKey = @json(config('reverb.apps.apps.0.key') ?: env('REVERB_APP_KEY', ''));
+                if (reverbKey && typeof WebSocket !== 'undefined') {
+                    try {
+                        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                        const wsUrl = `${wsProto}//${window.location.host}/app/${encodeURIComponent(reverbKey)}?protocol=7&client=anirium-wp&version=1.0&flash=false`;
+                        const ws = new WebSocket(wsUrl);
+                        const channelName = `presence-watch-party.${String(code).toUpperCase()}`;
+
+                        ws.onmessage = async (evt) => {
+                            try {
+                                const msg = JSON.parse(evt.data);
+                                if (msg.event === 'pusher:connection_established') {
+                                    const connData = JSON.parse(msg.data || '{}');
+                                    const socketId = connData.socket_id;
+                                    const authRes = await fetch('/broadcasting/auth', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf },
+                                        body: JSON.stringify({ socket_id: socketId, channel_name: channelName }),
+                                    });
+                                    if (authRes.ok) {
+                                        const authData = await authRes.json();
+                                        ws.send(JSON.stringify({
+                                            event: 'pusher:subscribe',
+                                            data: { channel: channelName, auth: authData.auth, channel_data: authData.channel_data },
+                                        }));
+                                    }
+                                } else if (msg.event === 'pusher:ping') {
+                                    ws.send(JSON.stringify({ event: 'pusher:pong', data: {} }));
+                                } else if (msg.event === 'room.updated') {
+                                    const payload = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
+                                    if (payload?.room) applyIncomingRoom(payload.room);
+                                } else if (msg.event === 'room.message') {
+                                    const payload = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
+                                    if (payload?.message) appendMessage(payload.message);
+                                } else if (msg.event === 'pusher_internal:member_removed') {
+                                    const payload = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
+                                    if (activeRoom?.leaderUserId && Number(payload?.user_id) === Number(activeRoom.leaderUserId)) {
+                                        handleRoomEnded();
+                                    }
+                                }
+                            } catch (_) {}
+                        };
+                        roomSocket = ws;
+                    } catch (_) {}
+                }
+
+                // 2. SSE em paralelo como fallback resiliente
                 const es = new EventSource(`/api/stream?room_code=${encodeURIComponent(code)}`);
                 const handleRoomUpdateEvent = (e) => {
                     try {
                         const data = JSON.parse(e.data);
-                        if (data.room) {
-                            const prevEp = activeRoom?.episodeId || activeRoom?.episode_id;
-                            const localIsLeader = activeRoom ? Boolean(activeRoom.isLeader) : Boolean(data.room.isLeader);
-                            activeRoom = { ...data.room, isLeader: localIsLeader };
-                            renderRoomPhaseUI(activeRoom);
-                            const nextEp = activeRoom.episodeId || activeRoom.episode_id;
-                            if (!activeRoom.isLeader && nextEp && nextEp !== prevEp) {
-                                mountTheaterPlayer(activeRoom);
-                            }
-                            const isSyncHold = activeRoom.phase === 'stabilizing' || activeRoom.phase === 'overtime';
-                            if (!activeRoom.isLeader || isSyncHold) {
-                                applyRemotePlayback(activeRoom);
-                            }
-                        }
+                        if (data.room) applyIncomingRoom(data.room);
                     } catch (_) {}
                 };
                 es.addEventListener('watch_party.updated', handleRoomUpdateEvent);
@@ -5002,6 +5066,11 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
             window.addEventListener('message', (event) => {
                 const msg = event.data;
                 if (!msg || typeof msg !== 'object') return;
+                if (msg.type === 'anirium:player:ready' && activeRoom) {
+                    renderRoomPhaseUI(activeRoom);
+                    applyRemotePlayback(activeRoom);
+                    return;
+                }
                 if (msg.type === 'anirium:wp:playing') {
                     const stabEl = document.getElementById('wp-theater-stabilizing');
                     if (stabEl) { stabEl.classList.add('hidden'); stabEl.classList.remove('flex'); }

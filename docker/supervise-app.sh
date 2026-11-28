@@ -2,8 +2,10 @@
 set -eu
 
 php_pid=''
+reverb_pid=''
 cleanup() {
     trap - EXIT INT TERM
+    [ -z "$reverb_pid" ] || kill "$reverb_pid" 2>/dev/null || true
     [ -z "$php_pid" ] || kill "$php_pid" 2>/dev/null || true
     killall crond 2>/dev/null || true
     wait 2>/dev/null || true
@@ -23,6 +25,10 @@ fi
 
 # Inicia o daemon de tarefas agendadas (Cron do Laravel a cada minuto)
 crond -b -l 8
+
+# Inicia o servidor WebSocket (Laravel Reverb) na porta interna 8081
+su -s /bin/sh www-data -c 'cd /var/www/html && /usr/local/bin/php artisan reverb:start --host=0.0.0.0 --port=8081 >> /var/www/html/storage/logs/reverb.log 2>&1' &
+reverb_pid=$!
 
 php-fpm -F &
 php_pid=$!

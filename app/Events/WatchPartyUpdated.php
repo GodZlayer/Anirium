@@ -3,6 +3,7 @@
 namespace App\Events;
 
 use Illuminate\Broadcasting\InteractsWithSockets;
+use Illuminate\Broadcasting\PresenceChannel;
 use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
 use Illuminate\Foundation\Events\Dispatchable;
@@ -18,12 +19,18 @@ class WatchPartyUpdated implements ShouldBroadcastNow
     public function __construct(
         public string $code,
         public array $room,
-    ) {}
+    ) {
+        // Ensure broadcast payload is viewer-agnostic; clients derive isLeader from leaderUserId.
+        unset($this->room['isLeader']);
+    }
 
     public function broadcastOn(): array
     {
+        $code = strtoupper($this->code);
+
         return [
-            new PrivateChannel('watch-party.'.strtoupper($this->code)),
+            new PresenceChannel('watch-party.'.$code),
+            new PrivateChannel('watch-party.'.$code),
         ];
     }
 

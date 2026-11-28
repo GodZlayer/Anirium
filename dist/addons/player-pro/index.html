@@ -5402,6 +5402,9 @@
         });
 
         initPlayer();
+        if (window.parent && window.parent !== window) {
+            try { window.parent.postMessage({ type: 'anirium:player:ready' }, '*'); } catch {}
+        }
     </script>
     <style>
         #wp-toggle-btn,
