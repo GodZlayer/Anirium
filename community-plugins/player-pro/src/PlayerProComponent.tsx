@@ -1149,7 +1149,8 @@ export default function PlayerProComponent({
       playbackIntentRef.current = !playbackIntentRef.current;
       if (windowTargetRef.current) windowTargetRef.current.playing = playbackIntentRef.current;
       setIsPlaying(playbackIntentRef.current);
-      if (!playbackIntentRef.current) videoRef.current.pause();
+      if (!playbackIntentRef.current) { videoRef.current.pause(); } else if (videoRef.current.paused) { videoRef.current.play().catch(() => {}); }
+      try { window.parent?.postMessage({ type: "anirium:wp:leader-control", action: playbackIntentRef.current ? "play" : "pause", positionSeconds: currentTime }, "*"); } catch {}
       return;
     }
     const target = windowTargetRef.current;
