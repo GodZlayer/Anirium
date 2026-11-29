@@ -88,7 +88,14 @@ export default function PlayerProComponent({
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "anirium:wp:state") {
-        setWatchPartyLocked(Boolean(msg.locked));
+        const locked = Boolean(msg.locked);
+        setWatchPartyLocked(locked);
+        if (locked || msg.phase === "stabilizing" || msg.phase === "overtime") {
+          playbackIntentRef.current = false;
+          if (windowTargetRef.current) windowTargetRef.current.playing = false;
+          if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
+          setIsPlaying(false);
+        }
         return;
       }
       if (msg.type !== "anirium:watch-party:sync") return;
@@ -902,13 +909,13 @@ export default function PlayerProComponent({
   useEffect(() => {
     if (customMediaSrc || !videoRef.current) return;
     if (bundledSubtitles && !serviceManifest?.continuousBuffer) {
-      if (playbackIntentRef.current && subtitleAhead > 0 && serviceWindow && !windowPending) videoRef.current.play().catch(() => {});
+      if (!watchPartyLocked && playbackIntentRef.current && subtitleAhead > 0 && serviceWindow && !windowPending) videoRef.current.play().catch(() => {});
       else videoRef.current.pause();
       return;
     }
     if (!serviceManifest?.continuousBuffer) return;
     const ready = jointBuffer.state && canStartBufferedPlayback(jointBuffer.state, bufferAheadSeconds, subtitleAhead, currentTime, decoderPlaying);
-    if (playbackIntentRef.current && ready) videoRef.current.play().catch(() => {});
+    if (!watchPartyLocked && playbackIntentRef.current && ready) videoRef.current.play().catch(() => {});
     else videoRef.current.pause();
   }, [bundledSubtitles, serviceManifest?.continuousBuffer, customMediaSrc, jointBuffer.state, bufferAheadSeconds, subtitleAhead, currentTime, isPlaying, decoderPlaying, streamSrc, serviceWindow, windowPending]);
 
@@ -1155,6 +1162,7 @@ export default function PlayerProComponent({
     }
     const playing = videoRef.current.paused;
     playbackIntentRef.current = playing;
+    try { window.parent?.postMessage({ type: "anirium:wp:leader-control", action: playing ? "play" : "pause", positionSeconds: currentTime }, "*"); } catch {}
     if (target) target.playing = playing;
     if (videoRef.current.paused) {
       videoRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
