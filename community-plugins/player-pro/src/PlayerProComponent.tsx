@@ -763,7 +763,8 @@ export default function PlayerProComponent({
   useEffect(() => {
     if (serviceWindow || !serviceManifest?.qualityOnDemand || !selectedQuality || !playbackTicket || !isServiceOnline || customMediaSrc) return;
     if (serviceManifest.windowOnDemand) {
-      void requestServiceWindow(windowTargetRef.current?.position ?? 0, selectedQuality, windowTargetRef.current?.playing ?? true);
+      const inWatchParty = typeof window !== "undefined" && (window.location.search.includes("wpPhase=") || window.location.search.includes("wpLocked="));
+      void requestServiceWindow(windowTargetRef.current?.position ?? 0, selectedQuality, inWatchParty ? false : (windowTargetRef.current?.playing ?? true));
       return;
     }
     const controller = new AbortController();
