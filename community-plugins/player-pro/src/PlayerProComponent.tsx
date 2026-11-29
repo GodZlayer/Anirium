@@ -119,6 +119,7 @@ export default function PlayerProComponent({
       }
     };
     window.addEventListener("message", onWatchPartyMessage);
+    try { window.parent?.postMessage({ type: "anirium:player:ready" }, "*"); } catch {}
     return () => window.removeEventListener("message", onWatchPartyMessage);
   }, []);
   const hlsRef = useRef<Hls | null>(null);
