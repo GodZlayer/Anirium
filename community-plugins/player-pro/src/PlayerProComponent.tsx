@@ -89,6 +89,7 @@ export default function PlayerProComponent({
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "anirium:wp:state") {
         const locked = Boolean(msg.locked);
+        (window as any).__aniriumWatchPartyLocked = locked;
         setWatchPartyLocked(locked);
         if (locked || msg.phase === "stabilizing" || msg.phase === "overtime") {
           playbackIntentRef.current = false;
@@ -100,6 +101,7 @@ export default function PlayerProComponent({
       }
       if (msg.type !== "anirium:watch-party:sync") return;
       const locked = Boolean(msg.controlsLocked);
+      (window as any).__aniriumWatchPartyLocked = locked;
       setWatchPartyLocked(locked);
       const video = videoRef.current;
       if (!video) return;
