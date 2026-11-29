@@ -1327,6 +1327,7 @@ export default function PlayerProComponent({
 			setPlaybackError("Este trecho ainda não está disponível. Atualize o Service para usar o seek sob demanda.");
 			return;
 		}
+		try { window.parent?.postMessage({ type: "anirium:wp:leader-control", action: "seek", positionSeconds: position }, "*"); } catch {}
 		void requestServiceWindow(position, selectedQuality, windowTargetRef.current?.playing ?? (serviceManifest?.continuousBuffer ? playbackIntentRef.current : !video.paused));
 	};
 
