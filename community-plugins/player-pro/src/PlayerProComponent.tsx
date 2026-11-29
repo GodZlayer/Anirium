@@ -646,7 +646,7 @@ export default function PlayerProComponent({
 	const sessionChoicesRef = useRef({ audio: "", subtitle: "" });
 	const sessionSubtitleOptions = existingSubtitleOptions(subtitleCatalog, selectedSubtitle);
 	sessionChoicesRef.current = { audio: selectedAudio, subtitle: bundledSubtitles ? "" : sessionSubtitleOptions[subtitleOption % Math.max(1, sessionSubtitleOptions.length)]?.id || "" };
-	const requestServiceWindow = useCallback(async (position: number, quality: string, playing: boolean, continuation = false) => {
+	const requestServiceWindow = useCallback(async (position: number, quality: string, playing: boolean, continuation = false, action: "seek" | "choices" = "seek") => {
 		completedPositionRef.current = null;
 		setPlaybackEnded(false);
 		if (!playbackTicket || !isServiceOnline || customMediaSrc || !Number.isFinite(position) || position < 0) return;
@@ -676,7 +676,7 @@ export default function PlayerProComponent({
 			// An explicit seek intentionally retires the old timeline instead.
 			let response = await fetch(sessionURL, continuation
 				? { method: "POST", signal: controller.signal }
-				: { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "seek", quality, position, playing, ...sessionChoicesRef.current }), signal: controller.signal });
+				: { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, quality, position, playing, ...sessionChoicesRef.current }), signal: controller.signal });
 			const deadline = Date.now() + requestBudget;
 			for (;;) {
 				if (!response.ok) throw new Error(response.status === 401 ? "A sessão expirou. Reabra o episódio." : "O Service não conseguiu preparar este trecho.");
@@ -727,7 +727,7 @@ export default function PlayerProComponent({
 	useEffect(() => {
 		if (serviceWindow && selectedQuality && (serviceWindow.quality !== selectedQuality || (serviceWindow.muxedAudio && selectedAudio && serviceWindow.audio !== selectedAudio))) {
 			const target = windowTargetRef.current;
-			void requestServiceWindow(target?.position ?? currentTime, selectedQuality, target?.playing ?? isPlaying);
+			void requestServiceWindow(target?.position ?? currentTime, selectedQuality, target?.playing ?? isPlaying, false, "choices");
 		}
 	}, [selectedQuality, selectedAudio]);
 
@@ -1546,7 +1546,18 @@ export default function PlayerProComponent({
             )}
             {serviceManifest?.continuousBuffer && !customMediaSrc && !windowPending && !playbackEnded && (!jointBuffer.state || !canStartBufferedPlayback(jointBuffer.state, bufferAheadSeconds, subtitleAhead, currentTime, decoderPlaying)) && (
               <div role="status" className="absolute inset-x-4 top-4 rounded-lg bg-[color:var(--wc-bgBase)]/90 p-3 text-sm text-[color:var(--wc-stateWarning)]">
-                {jointBuffer.error || "Preparando buffer de vídeo, áudio e legendas…"}
+                {jointBuffer.error || (() => {
+                  const st = jointBuffer.state;
+                  if (!st) return "Preparando buffer de vídeo, áudio e legendas…";
+                  const target = decoderPlaying && st.buffer.continueSeconds !== undefined ? st.buffer.continueSeconds : st.buffer.targetSeconds;
+                  const missing: string[] = [];
+                  if (st.coverage.videoAhead < target || bufferAheadSeconds < target) missing.push("vídeo");
+                  if (st.coverage.audioRequired && st.coverage.audioAhead < target) missing.push("áudio");
+                  if (st.coverage.subtitleRequired && (st.coverage.subtitleAhead < target || subtitleAhead < target)) missing.push("legendas");
+                  if (missing.length === 0) return "Preparando buffer…";
+                  const label = missing.length === 1 ? missing[0] : `${missing.slice(0, -1).join(", ")} e ${missing[missing.length - 1]}`;
+                  return `Preparando buffer de ${label}…`;
+                })()}
               </div>
             )}
             {playbackError && (
@@ -1728,7 +1739,7 @@ export default function PlayerProComponent({
         >
           <div
             className="absolute inset-y-0 left-0 bg-[#3A3A43]/80 rounded-full transition-all"
-            title={`Buffer do navegador: ${bufferAheadSeconds.toFixed(1)}s à frente${jointBuffer.state ? ` • Service: ${jointBuffer.state.buffer.commonAhead.toFixed(1)}s conjuntos` : jointBuffer.error ? ` • ${jointBuffer.error}` : ""}`}
+            title={`Buffer do navegador: ${bufferAheadSeconds.toFixed(1)}s à frente${jointBuffer.state ? ` • Vídeo: ${jointBuffer.state.coverage.videoAhead.toFixed(1)}s • Áudio: ${jointBuffer.state.coverage.audioAhead.toFixed(1)}s • Legenda: ${jointBuffer.state.coverage.subtitleAhead.toFixed(1)}s` : jointBuffer.error ? ` • ${jointBuffer.error}` : ""}`}
             style={{ left: `${(currentTime / (duration || 1)) * 100}%`, width: `${downloadedPercent}%` }}
           />
           <div
