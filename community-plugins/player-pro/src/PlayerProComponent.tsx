@@ -86,7 +86,12 @@ export default function PlayerProComponent({
   useEffect(() => {
     const onWatchPartyMessage = (event: MessageEvent) => {
       const msg = event.data;
-      if (!msg || typeof msg !== "object" || msg.type !== "anirium:watch-party:sync") return;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "anirium:wp:state") {
+        setWatchPartyLocked(Boolean(msg.locked));
+        return;
+      }
+      if (msg.type !== "anirium:watch-party:sync") return;
       const locked = Boolean(msg.controlsLocked);
       setWatchPartyLocked(locked);
       const video = videoRef.current;
