@@ -5378,11 +5378,14 @@
                     const offset = currentEpPos - (dom.video.currentTime || 0);
                     try { dom.video.currentTime = Math.max(0, targetPos - offset); } catch {}
                 }
+                state.wpDesiredPlaying = !isSyncHold && (msg.status === 'playing' || msg.isPlaying === true);
                 if (isSyncHold || msg.status === 'paused' || msg.isPlaying === false) {
                     if (!dom.video.paused) {
                         dom.video.pause();
                     }
-                } else if ((msg.status === 'playing' || msg.isPlaying === true) && !isSyncHold && dom.video.paused) {
+                } else if (state.wpDesiredPlaying && dom.video.paused) {
+                    state.initialPlaybackStarted = true;
+                    if (dom.centralOverlay) dom.centralOverlay.style.display = 'none';
                     ensureWatchPartyAutoplay();
                 }
                 return;
