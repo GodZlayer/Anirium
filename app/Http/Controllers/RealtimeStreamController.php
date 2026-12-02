@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\User;
 use App\Services\RealtimeEventStore;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class RealtimeStreamController extends Controller
@@ -32,8 +34,24 @@ class RealtimeStreamController extends Controller
         }
 
         $roomCode = strtoupper(preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $request->query('room_code', '')));
-        if ($roomCode !== '' && strlen($roomCode) <= 32) {
-            $channels[] = "room:{$roomCode}";
+        if ($roomCode !== '' && strlen($roomCode) <= 32 && $user instanceof User && $user->hasActiveAniriumPlus()) {
+            $room = DB::table('watch_party_rooms')
+                ->where('code', $roomCode)
+                ->where('status', '!=', 'ended')
+                ->first(['id', 'leader_user_id']);
+
+            if ($room) {
+                $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+                $isAllowedMember = $isLeader || DB::table('watch_party_members')
+                    ->where('room_id', $room->id)
+                    ->where('user_id', $user->id)
+                    ->whereNull('banned_at')
+                    ->exists();
+
+                if ($isAllowedMember) {
+                    $channels[] = "room:{$roomCode}";
+                }
+            }
         }
 
         $channels = array_values(array_unique($channels));

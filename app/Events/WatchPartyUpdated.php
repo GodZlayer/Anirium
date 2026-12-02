@@ -20,8 +20,8 @@ class WatchPartyUpdated implements ShouldBroadcastNow
         public string $code,
         public array $room,
     ) {
-        // Ensure broadcast payload is viewer-agnostic; clients derive isLeader from leaderUserId.
-        unset($this->room['isLeader']);
+        // Ensure broadcast payload is viewer-agnostic; clients derive isLeader/isModerator locally.
+        unset($this->room['isLeader'], $this->room['isModerator']);
     }
 
     public function broadcastOn(): array

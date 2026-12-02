@@ -61,6 +61,13 @@
         modal?.classList.add('hidden');
     };
 
+    const escapeHtml = (value) => String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
     window.refreshSalasLiveSchedule = async () => {
         if (!liveList) return;
         try {
@@ -71,20 +78,36 @@
                 liveList.innerHTML = '<p class="text-zinc-400 text-xs col-span-full">Nenhuma Live Pública ativa no momento. As salas abrem automaticamente nos lançamentos.</p>';
                 return;
             }
-            liveList.innerHTML = lives.map(item => `
-                <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 flex flex-col justify-between gap-2">
-                    <div>
-                        <div class="flex items-center justify-between gap-2">
-                            <span class="font-semibold text-white truncate">${item.workTitle || 'Lançamento'}</span>
-                            ${item.liveLocked ? '<span class="shrink-0 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white">AO VIVO</span>' : '<span class="shrink-0 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">EM BREVE</span>'}
+            liveList.innerHTML = lives.map(item => {
+                const safeTitle = escapeHtml(item.workTitle || 'Lançamento');
+                const safeEp = escapeHtml(item.episodeNumber ?? '?');
+                const safeMembers = escapeHtml(item.membersCount ?? 0);
+                const safeCtrl = escapeHtml(item.controlledBy || 'Anirium Live');
+                const safeCode = item.code ? escapeHtml(item.code) : '';
+                const actionBtn = safeCode
+                    ? `<button type="button" data-salas-live-code="${safeCode}" class="w-full rounded-lg bg-red-600/90 hover:bg-red-500 py-1.5 text-xs font-semibold text-white transition">Entrar na Live</button>`
+                    : `<button type="button" disabled class="w-full rounded-lg bg-white/10 py-1.5 text-xs font-semibold text-zinc-400 cursor-not-allowed">Aguardando abertura...</button>`;
+                return `
+                    <div class="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 flex flex-col justify-between gap-2">
+                        <div>
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="font-semibold text-white truncate">${safeTitle}</span>
+                                ${item.liveLocked ? '<span class="shrink-0 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white">AO VIVO</span>' : '<span class="shrink-0 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">EM BREVE</span>'}
+                            </div>
+                            <p class="text-xs text-zinc-400 mt-1">Ep ${safeEp} • ${safeMembers} assistindo • ${safeCtrl}</p>
                         </div>
-                        <p class="text-xs text-zinc-400 mt-1">Ep ${item.episodeNumber ?? '?'} • ${item.membersCount} assistindo • ${item.controlledBy}</p>
+                        ${actionBtn}
                     </div>
-                    <button type="button" onclick="window.closeSalasModal?.(); window.AniriumWatchParty?.openRoom('${item.code}')" class="w-full rounded-lg bg-red-600/90 hover:bg-red-500 py-1.5 text-xs font-semibold text-white transition">
-                        Entrar na Live
-                    </button>
-                </div>
-            `).join('');
+                `;
+            }).join('');
+            liveList.querySelectorAll('[data-salas-live-code]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const code = btn.getAttribute('data-salas-live-code');
+                    if (!code) return;
+                    window.closeSalasModal?.();
+                    window.AniriumWatchParty?.openRoom(code);
+                });
+            });
         } catch (_) {
             liveList.innerHTML = '<p class="text-red-300 text-xs col-span-full">Não foi possível carregar as lives agora.</p>';
         }
@@ -100,7 +123,7 @@
             const res = await fetch(`/api/watch-party/by-handle/${encodeURIComponent(raw)}`, { headers: { Accept: 'application/json' } });
             const data = await res.json();
             if (!res.ok || !data.active) {
-                resultBox.innerHTML = `<p class="text-xs text-zinc-300">Nenhuma sala ativa encontrada para <strong>${raw}</strong>.</p>`;
+                resultBox.innerHTML = `<p class="text-xs text-zinc-300">Nenhuma sala ativa encontrada para <strong>${escapeHtml(raw)}</strong>.</p>`;
                 return;
             }
             const passInput = data.hasPassword
@@ -109,8 +132,8 @@
             resultBox.innerHTML = `
                 <div class="flex items-center justify-between gap-2">
                     <div>
-                        <p class="font-semibold text-white">Sala ativa de @${data.handle}</p>
-                        <p class="text-xs text-zinc-400">Ep ${data.episodeNumber ?? '?'} • ${data.membersCount} na sala ${data.hasPassword ? '• 🔒 Com senha' : '• Aberta'}</p>
+                        <p class="font-semibold text-white">Sala ativa de @${escapeHtml(data.handle)}</p>
+                        <p class="text-xs text-zinc-400">Ep ${escapeHtml(data.episodeNumber ?? '?')} • ${escapeHtml(data.membersCount ?? 0)} na sala ${data.hasPassword ? '• 🔒 Com senha' : '• Aberta'}</p>
                     </div>
                 </div>
                 ${passInput}
@@ -124,12 +147,14 @@
                 if (window.AniriumWatchParty?.openRoom) {
                     window.AniriumWatchParty.openRoom(data.code, pwd);
                 } else {
-                    const url = `/?party=${encodeURIComponent(data.code)}` + (pwd ? `&partyPass=${encodeURIComponent(pwd)}` : '');
-                    window.location.href = url;
+                    if (pwd) {
+                        try { sessionStorage.setItem(`anirium:wp:pendingPass:${data.code}`, pwd); } catch (_) {}
+                    }
+                    window.location.href = `/?party=${encodeURIComponent(data.code)}`;
                 }
             });
         } catch (_) {
-            resultBox.innerHTML = '<p class="text-xs text-red-300">Erro ao consultar sala.</p>';
+            resultBox.innerHTML = '<p class="text-red-300 text-xs col-span-full">Erro ao consultar sala.</p>';
         }
     });
 })();

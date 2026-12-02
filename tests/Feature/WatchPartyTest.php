@@ -148,8 +148,8 @@ class WatchPartyTest extends TestCase
     public function test_player_pro_includes_relative_watch_party_script(): void
     {
         $html = (string) file_get_contents(public_path('addons/player-pro/index.html'));
-        $this->assertStringContainsString('id="wp-toggle-btn"', $html);
-        $this->assertStringContainsString('./watch-party.js', $html);
+        $this->assertStringContainsString('anirium:watch-party:sync', $html);
+        $this->assertStringContainsString('anirium:wp:state', $html);
     }
 
     public function test_history_requires_plus_and_applies_minus_5_minutes_watched_rule(): void
@@ -210,5 +210,56 @@ class WatchPartyTest extends TestCase
         $this->actingAs($userA)->postJson('/api/watch-party/rooms/OVRTIME1/peers', ['peers' => ['192.168.1.20:6881', 'invalid-peer']])
             ->assertOk()
             ->assertJson(['peers' => ['192.168.1.20:6881']]);
+    }
+
+    public function test_security_moderation_and_live_chat_regressions(): void
+    {
+        $leader = User::factory()->create(['tier' => 2, 'handle' => 'leader1']);
+        $mod = User::factory()->create(['tier' => 2, 'handle' => 'mod1']);
+        $intruder = User::factory()->create(['tier' => 2, 'handle' => 'intruder1']);
+
+        // 1. Party room without workId stores null (PostgreSQL uuid-safe)
+        $create = $this->actingAs($leader)->postJson('/api/watch-party/rooms', [
+            'mode' => 'party',
+            'password' => 'secret99',
+        ])->assertCreated();
+        $code = $create->json('code');
+        $this->assertNull(DB::table('watch_party_rooms')->where('code', $code)->value('work_id'));
+
+        // 2. Non-member cannot bypass password via state, messages, ready, or peers
+        $this->actingAs($intruder)->getJson("/api/watch-party/rooms/{$code}")
+            ->assertForbidden()
+            ->assertJson(['error' => 'password_required']);
+        $this->actingAs($intruder)->postJson("/api/watch-party/rooms/{$code}/messages", ['body' => 'hi'])
+            ->assertForbidden()
+            ->assertJson(['error' => 'not_a_room_member']);
+        $this->actingAs($intruder)->postJson("/api/watch-party/rooms/{$code}/ready", ['bufferedSeconds' => 200])
+            ->assertForbidden()
+            ->assertJson(['error' => 'not_a_room_member']);
+        $this->actingAs($intruder)->getJson("/api/watch-party/rooms/{$code}/peers")
+            ->assertForbidden()
+            ->assertJson(['error' => 'not_a_room_member']);
+
+        // 3. Moderator role is preserved across GET /state polls
+        $this->actingAs($mod)->postJson("/api/watch-party/rooms/{$code}/join", ['password' => 'secret99'])
+            ->assertOk();
+        $this->actingAs($leader)->postJson("/api/watch-party/rooms/{$code}/moderate", [
+            'targetUserId' => $mod->id,
+            'action' => 'promote_mod',
+        ])->assertOk();
+        $this->actingAs($mod)->getJson("/api/watch-party/rooms/{$code}")
+            ->assertOk()
+            ->assertJsonPath('room.isModerator', true);
+
+        // 4. Live launch chat remains open after liveLocked = true
+        $liveCreate = $this->actingAs($leader)->postJson('/api/watch-party/rooms', [
+            'mode' => 'live_launch',
+            'workId' => '0fa627c1-3ee1-4f18-8771-43ceb9651da8',
+            'launchAt' => now()->subMinutes(10)->toIso8601String(),
+        ])->assertCreated();
+        $liveCode = $liveCreate->json('code');
+        $this->actingAs($leader)->postJson("/api/watch-party/rooms/{$liveCode}/messages", [
+            'body' => 'Chat durante a live!',
+        ])->assertCreated();
     }
 }

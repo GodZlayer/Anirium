@@ -428,7 +428,7 @@ class WatchPartyController extends Controller
         if ($mode === 'live_launch' && empty($validated['workId'])) {
             return response()->json(['message' => 'The work id field is required for live_launch.'], 422);
         }
-        $workId = isset($validated['workId']) ? strtolower($validated['workId']) : '';
+        $workId = isset($validated['workId']) ? strtolower($validated['workId']) : null;
         $episodeId = isset($validated['episodeId']) ? strtolower($validated['episodeId']) : null;
         $now = now();
 
@@ -514,6 +514,22 @@ class WatchPartyController extends Controller
         }
 
         $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        $leaderRule = $room->leader_user_id !== null
+            ? DB::table('watch_party_leader_rules')
+                ->where('leader_user_id', $room->leader_user_id)
+                ->where('target_user_id', $user->id)
+                ->first()
+            : null;
+        $existingMember = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $user->id)
+            ->first();
+        if (! $isLeader && (($existingMember && ! empty($existingMember->banned_at)) || ($leaderRule && ! empty($leaderRule->banned_at)))) {
+            return response()->json([
+                'error' => 'banned_from_room',
+                'message' => 'Você foi banido das salas deste líder.',
+            ], 403);
+        }
         if (! $isLeader && ! empty($room->password_hash)) {
             $provided = (string) $request->input('password', '');
             if ($provided === '') {
@@ -525,8 +541,15 @@ class WatchPartyController extends Controller
         }
 
         $isReady = $request->boolean('ready', true);
-        $role = $isLeader ? 'leader' : 'member';
+        $isPersistedMod = ($existingMember && $existingMember->role === 'moderator') || ($leaderRule && (bool) $leaderRule->is_moderator);
+        $role = $isLeader ? 'leader' : ($isPersistedMod ? 'moderator' : 'member');
         $this->upsertMember((int) $room->id, (int) $user->id, $role, $isReady);
+        if (! $isLeader && $leaderRule && ! empty($leaderRule->muted_until) && Carbon::parse($leaderRule->muted_until)->isFuture()) {
+            DB::table('watch_party_members')
+                ->where('room_id', $room->id)
+                ->where('user_id', $user->id)
+                ->update(['muted_until' => $leaderRule->muted_until, 'updated_at' => now()]);
+        }
 
         // Em sala privada: ao entrar um novo participante com episódio ativo, pausa todos e entra em modo sync por 45s
         if (! $isLeader && $room->mode !== 'live_launch' && ! empty($room->episode_id)) {
@@ -541,7 +564,7 @@ class WatchPartyController extends Controller
                 'updated_at' => $now,
             ]);
             $room = DB::table('watch_party_rooms')->where('id', $room->id)->first();
-            $formattedForBroadcast = $this->formatRoomState($room, (int) $user->id, 0);
+            $formattedForBroadcast = $this->sanitizeForBroadcast($this->formatRoomState($room, (int) $user->id, 0));
             try {
                 broadcast(new WatchPartyUpdated($room->code, $formattedForBroadcast))->toOthers();
             } catch (\Throwable) {
@@ -551,7 +574,7 @@ class WatchPartyController extends Controller
             ]);
         } else {
             app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.updated', [
-                'room' => $this->formatRoomState($room, (int) $user->id, 0),
+                'room' => $this->sanitizeForBroadcast($this->formatRoomState($room, (int) $user->id, 0)),
             ]);
         }
 
@@ -573,8 +596,44 @@ class WatchPartyController extends Controller
             return response()->json(['error' => 'room_not_found'], 404);
         }
 
-        $role = ($room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id) ? 'leader' : 'member';
-        $this->upsertMember((int) $room->id, (int) $user->id, $role, $request->boolean('ready', true));
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        $leaderRule = $room->leader_user_id !== null
+            ? DB::table('watch_party_leader_rules')
+                ->where('leader_user_id', $room->leader_user_id)
+                ->where('target_user_id', $user->id)
+                ->first()
+            : null;
+        $existingMember = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $user->id)
+            ->first();
+
+        if (! $isLeader && (($existingMember && ! empty($existingMember->banned_at)) || ($leaderRule && ! empty($leaderRule->banned_at)))) {
+            return response()->json([
+                'error' => 'banned_from_room',
+                'message' => 'Você foi banido das salas deste líder.',
+            ], 403);
+        }
+
+        if (! $isLeader && ! $existingMember) {
+            if (! empty($room->password_hash)) {
+                return response()->json([
+                    'error' => 'password_required',
+                    'message' => 'Esta sala exige senha.',
+                ], 403);
+            }
+            if ($room->mode === 'live_launch' && $this->computeLiveState($room, now())['liveLocked']) {
+                return response()->json([
+                    'error' => 'live_already_started',
+                    'message' => 'Esta Live Pública já iniciou. Só é possível entrar durante o carregamento inicial.',
+                ], 403);
+            }
+        }
+
+        $isPersistedMod = ($existingMember && $existingMember->role === 'moderator') || ($leaderRule && (bool) $leaderRule->is_moderator);
+        $role = $isLeader ? 'leader' : ($isPersistedMod ? 'moderator' : 'member');
+        $defaultReady = $existingMember ? (bool) $existingMember->is_ready : false;
+        $this->upsertMember((int) $room->id, (int) $user->id, $role, $request->boolean('ready', $defaultReady));
 
         $afterId = max(0, (int) $request->integer('after_id', 0));
 
@@ -672,7 +731,7 @@ class WatchPartyController extends Controller
                 }
                 $updates['episode_id'] = isset($validated['episodeId']) ? strtolower($validated['episodeId']) : $room->episode_id;
                 $updates['episode_number'] = $validated['episodeNumber'] ?? $room->episode_number;
-                $updates['status'] = 'playing';
+                $updates['status'] = $room->mode === 'live_launch' ? 'playing' : 'paused';
                 $updates['phase'] = 'stabilizing';
                 $updates['sync_lock_until'] = $now->copy()->addSeconds(60);
                 $updates['sync_overtime_until'] = null;
@@ -709,12 +768,13 @@ class WatchPartyController extends Controller
         $formatted = $this->formatRoomState($updated, (int) $user->id, 0);
 
         $eventName = $updated->status === 'ended' ? 'watch_party.ended' : 'watch_party.updated';
+        $broadcastPayload = $this->sanitizeForBroadcast($formatted);
         try {
-            broadcast(new WatchPartyUpdated($updated->code, $formatted))->toOthers();
+            broadcast(new WatchPartyUpdated($updated->code, $broadcastPayload))->toOthers();
         } catch (\Throwable) {
         }
         app(RealtimeEventStore::class)->publish('room:'.strtoupper($updated->code), $eventName, [
-            'room' => $formatted,
+            'room' => $broadcastPayload,
         ]);
 
         return response()->json([
@@ -735,15 +795,33 @@ class WatchPartyController extends Controller
             return response()->json(['error' => 'room_not_found'], 404);
         }
 
-        // Salas públicas (live_launch): só permite entrar durante o loading/pré-estreia (antes de iniciar)
-        if ($room->mode === 'live_launch') {
-            $liveState = $this->computeLiveState($room, now());
-            if ($liveState['liveLocked']) {
-                return response()->json([
-                    'error' => 'live_already_started',
-                    'message' => 'Esta Live Pública já iniciou. Só é possível entrar durante o carregamento inicial.',
-                ], 403);
-            }
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        $leaderRule = $room->leader_user_id !== null
+            ? DB::table('watch_party_leader_rules')
+                ->where('leader_user_id', $room->leader_user_id)
+                ->where('target_user_id', $user->id)
+                ->first()
+            : null;
+        $memberRow = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $user->id)
+            ->first();
+        if (! $isLeader && ! $memberRow) {
+            return response()->json([
+                'error' => 'not_a_room_member',
+                'message' => 'Entre na sala antes de enviar mensagens.',
+            ], 403);
+        }
+        if (! $isLeader && (($memberRow && ! empty($memberRow->banned_at)) || ($leaderRule && ! empty($leaderRule->banned_at)))) {
+            return response()->json(['error' => 'banned_from_room', 'message' => 'Você foi banido desta sala.'], 403);
+        }
+        if ($memberRow && ! empty($memberRow->muted_until) && Carbon::parse($memberRow->muted_until)->isFuture()) {
+            $rem = (int) now()->diffInSeconds(Carbon::parse($memberRow->muted_until));
+
+            return response()->json([
+                'error' => 'chat_timeout',
+                'message' => "Você está em timeout no chat ({$rem}s restantes).",
+            ], 403);
         }
 
         $validated = $request->validate([
@@ -780,6 +858,172 @@ class WatchPartyController extends Controller
         ], 201);
     }
 
+    public function forceStart(Request $request, string $code): JsonResponse
+    {
+        [$user, $error] = $this->requirePlusUser();
+        if ($error !== null) {
+            return $error;
+        }
+
+        $room = DB::table('watch_party_rooms')->where('code', strtoupper($code))->first();
+        if (! $room || $room->status === 'ended') {
+            return response()->json(['error' => 'room_not_found'], 404);
+        }
+
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        $isMod = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $user->id)
+            ->where('role', 'moderator')
+            ->whereNull('banned_at')
+            ->exists();
+
+        if (! $isLeader && ! $isMod) {
+            return response()->json(['error' => 'forbidden', 'message' => 'Apenas o líder ou moderador pode liberar o sync.'], 403);
+        }
+
+        $now = now();
+        $playNow = $request->boolean('play', false);
+        DB::table('watch_party_rooms')->where('id', $room->id)->update([
+            'status' => $playNow ? 'playing' : 'paused',
+            'phase' => 'playing',
+            'sync_lock_until' => null,
+            'sync_overtime_until' => null,
+            'playback_updated_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        $room = DB::table('watch_party_rooms')->where('id', $room->id)->first();
+        $formatted = $this->formatRoomState($room, (int) $user->id, 0);
+        $broadcastPayload = $this->sanitizeForBroadcast($formatted);
+        try {
+            broadcast(new WatchPartyUpdated($room->code, $broadcastPayload))->toOthers();
+        } catch (\Throwable) {
+        }
+        app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.updated', [
+            'room' => $broadcastPayload,
+        ]);
+
+        return response()->json(['status' => 'ok', 'room' => $formatted]);
+    }
+
+    public function moderate(Request $request, string $code): JsonResponse
+    {
+        [$user, $error] = $this->requirePlusUser();
+        if ($error !== null) {
+            return $error;
+        }
+
+        $room = DB::table('watch_party_rooms')->where('code', strtoupper($code))->first();
+        if (! $room || $room->status === 'ended') {
+            return response()->json(['error' => 'room_not_found'], 404);
+        }
+
+        $validated = $request->validate([
+            'targetUserId' => ['required', 'integer'],
+            'action' => ['required', 'string', 'in:promote_mod,demote_mod,timeout,kick,ban'],
+            'minutes' => ['nullable', 'integer', 'min:1', 'max:120'],
+        ]);
+
+        $targetUserId = (int) $validated['targetUserId'];
+        $action = (string) $validated['action'];
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        $isMod = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $user->id)
+            ->where('role', 'moderator')
+            ->whereNull('banned_at')
+            ->exists();
+
+        if (! $isLeader && ! $isMod) {
+            return response()->json(['error' => 'forbidden', 'message' => 'Sem permissão de moderação.'], 403);
+        }
+        if (in_array($action, ['promote_mod', 'demote_mod'], true) && ! $isLeader) {
+            return response()->json(['error' => 'forbidden', 'message' => 'Apenas o líder pode gerenciar moderadores.'], 403);
+        }
+        if ($targetUserId === (int) $user->id || ($room->leader_user_id !== null && $targetUserId === (int) $room->leader_user_id)) {
+            return response()->json(['error' => 'invalid_target', 'message' => 'Não é possível moderar o líder da sala.'], 422);
+        }
+
+        $targetMember = DB::table('watch_party_members')
+            ->where('room_id', $room->id)
+            ->where('user_id', $targetUserId)
+            ->first();
+        if (! $targetMember) {
+            return response()->json(['error' => 'member_not_found'], 404);
+        }
+        if (! $isLeader && $targetMember->role === 'moderator') {
+            return response()->json(['error' => 'forbidden', 'message' => 'Moderador não pode punir outro moderador.'], 403);
+        }
+
+        $now = now();
+        $leaderId = $room->leader_user_id !== null ? (int) $room->leader_user_id : null;
+        if ($action === 'promote_mod') {
+            DB::table('watch_party_members')->where('id', $targetMember->id)->update(['role' => 'moderator', 'updated_at' => $now]);
+            if ($leaderId !== null) {
+                DB::table('watch_party_leader_rules')->updateOrInsert(
+                    ['leader_user_id' => $leaderId, 'target_user_id' => $targetUserId],
+                    ['is_moderator' => true, 'updated_at' => $now, 'created_at' => $now]
+                );
+            }
+        } elseif ($action === 'demote_mod') {
+            DB::table('watch_party_members')->where('id', $targetMember->id)->update(['role' => 'member', 'updated_at' => $now]);
+            if ($leaderId !== null) {
+                DB::table('watch_party_leader_rules')->updateOrInsert(
+                    ['leader_user_id' => $leaderId, 'target_user_id' => $targetUserId],
+                    ['is_moderator' => false, 'updated_at' => $now, 'created_at' => $now]
+                );
+            }
+        } elseif ($action === 'timeout') {
+            $minutes = (int) ($validated['minutes'] ?? 5);
+            $mutedUntil = $now->copy()->addMinutes($minutes);
+            DB::table('watch_party_members')->where('id', $targetMember->id)->update([
+                'muted_until' => $mutedUntil,
+                'updated_at' => $now,
+            ]);
+            if ($leaderId !== null) {
+                DB::table('watch_party_leader_rules')->updateOrInsert(
+                    ['leader_user_id' => $leaderId, 'target_user_id' => $targetUserId],
+                    ['muted_until' => $mutedUntil, 'updated_at' => $now, 'created_at' => $now]
+                );
+            }
+        } elseif ($action === 'kick') {
+            DB::table('watch_party_members')->where('id', $targetMember->id)->delete();
+        } elseif ($action === 'ban') {
+            DB::table('watch_party_members')->where('id', $targetMember->id)->update([
+                'banned_at' => $now,
+                'role' => 'member',
+                'updated_at' => $now,
+            ]);
+            if ($leaderId !== null) {
+                DB::table('watch_party_leader_rules')->updateOrInsert(
+                    ['leader_user_id' => $leaderId, 'target_user_id' => $targetUserId],
+                    ['banned_at' => $now, 'is_moderator' => false, 'updated_at' => $now, 'created_at' => $now]
+                );
+            }
+        }
+
+        if (in_array($action, ['kick', 'ban', 'timeout'], true)) {
+            app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.moderated', [
+                'targetUserId' => $targetUserId,
+                'action' => $action,
+                'minutes' => (int) ($validated['minutes'] ?? 5),
+            ]);
+        }
+
+        $formatted = $this->formatRoomState($room, (int) $user->id, 0);
+        $broadcastPayload = $this->sanitizeForBroadcast($formatted);
+        try {
+            broadcast(new WatchPartyUpdated($room->code, $broadcastPayload))->toOthers();
+        } catch (\Throwable) {
+        }
+        app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.updated', [
+            'room' => $broadcastPayload,
+        ]);
+
+        return response()->json(['status' => 'ok', 'room' => $formatted]);
+    }
+
     public function leave(Request $request, string $code): JsonResponse
     {
         [$user, $error] = $this->requirePlusUser();
@@ -810,7 +1054,7 @@ class WatchPartyController extends Controller
             ]);
         } else {
             app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.updated', [
-                'room' => $this->formatRoomState($room, (int) $user->id, 0),
+                'room' => $this->sanitizeForBroadcast($this->formatRoomState($room, (int) $user->id, 0)),
             ]);
         }
 
@@ -832,13 +1076,13 @@ class WatchPartyController extends Controller
 
     public function reportBuffer(Request $request, string $code): JsonResponse
     {
-        $user = $request->user();
-        if (! $user) {
-            return response()->json(['error' => 'unauthenticated'], 401);
+        [$user, $error] = $this->requirePlusUser();
+        if ($error !== null) {
+            return $error;
         }
 
         $room = $this->findRoom($code);
-        if (! $room) {
+        if (! $room || $room->status === 'ended') {
             return response()->json(['error' => 'room_not_found'], 404);
         }
 
@@ -850,6 +1094,10 @@ class WatchPartyController extends Controller
             ->where('room_id', $room->id)
             ->where('user_id', $user->id)
             ->first();
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        if (! $isLeader && (! $prev || ! empty($prev->banned_at))) {
+            return response()->json(['error' => 'not_a_room_member'], 403);
+        }
         $prevBuffered = (int) ($prev->buffered_seconds ?? 0);
         $prevReady = (bool) ($prev->is_ready ?? false);
 
@@ -867,12 +1115,15 @@ class WatchPartyController extends Controller
         if (in_array((string) ($room->phase ?? ''), ['stabilizing', 'overtime'], true)) {
             $unreadyCount = DB::table('watch_party_members')
                 ->where('room_id', $room->id)
+                ->whereNull('banned_at')
+                ->where('last_seen_at', '>=', $now->copy()->subSeconds(45))
                 ->where('buffered_seconds', '<', self::TARGET_BUFFER_SECONDS)
                 ->count();
 
             if ($unreadyCount === 0) {
+                $nextStatus = $room->mode === 'live_launch' ? 'playing' : 'paused';
                 DB::table('watch_party_rooms')->where('id', $room->id)->update([
-                    'status' => 'playing',
+                    'status' => $nextStatus,
                     'phase' => 'playing',
                     'sync_lock_until' => null,
                     'sync_overtime_until' => null,
@@ -881,8 +1132,13 @@ class WatchPartyController extends Controller
                 ]);
                 $room = $this->findRoom($code);
                 if ($room) {
+                    $formatted = $this->sanitizeForBroadcast($this->formatRoomState($room, (int) $user->id, 0));
+                    try {
+                        broadcast(new WatchPartyUpdated($room->code, $formatted))->toOthers();
+                    } catch (\Throwable) {
+                    }
                     app(RealtimeEventStore::class)->publish('room:'.strtoupper($room->code), 'watch_party.updated', [
-                        'room' => $this->formatRoomState($room, (int) $user->id, 0),
+                        'room' => $formatted,
                     ]);
                     $broadcasted = true;
                 }
@@ -892,7 +1148,7 @@ class WatchPartyController extends Controller
         $fresh = $this->findRoom($code);
         if (! $broadcasted && $fresh && ($prevReady !== $isReady || abs($buffered - $prevBuffered) >= 5)) {
             app(RealtimeEventStore::class)->publish('room:'.strtoupper($fresh->code), 'watch_party.updated', [
-                'room' => $this->formatRoomState($fresh, (int) $user->id, 0),
+                'room' => $this->sanitizeForBroadcast($this->formatRoomState($fresh, (int) $user->id, 0)),
             ]);
         }
 
@@ -903,14 +1159,26 @@ class WatchPartyController extends Controller
 
     public function peers(Request $request, string $code): JsonResponse
     {
-        $user = $request->user();
-        if (! $user) {
-            return response()->json(['error' => 'unauthenticated'], 401);
+        [$user, $error] = $this->requirePlusUser();
+        if ($error !== null) {
+            return $error;
         }
 
         $room = $this->findRoom($code);
-        if (! $room) {
+        if (! $room || $room->status === 'ended') {
             return response()->json(['error' => 'room_not_found'], 404);
+        }
+
+        $isLeader = $room->leader_user_id !== null && (int) $room->leader_user_id === (int) $user->id;
+        if (! $isLeader) {
+            $isMember = DB::table('watch_party_members')
+                ->where('room_id', $room->id)
+                ->where('user_id', $user->id)
+                ->whereNull('banned_at')
+                ->exists();
+            if (! $isMember) {
+                return response()->json(['error' => 'not_a_room_member'], 403);
+            }
         }
 
         $cacheKey = 'wp:peers:'.strtoupper($room->code);
@@ -970,6 +1238,17 @@ class WatchPartyController extends Controller
             'peers' => array_keys($existing),
             'subtitles' => array_values($existingSubs),
         ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $room
+     * @return array<string, mixed>
+     */
+    private function sanitizeForBroadcast(array $room): array
+    {
+        unset($room['isLeader'], $room['isModerator']);
+
+        return $room;
     }
 
     private function upsertMember(int $roomId, int $userId, string $role, bool $isReady): void
@@ -1039,8 +1318,9 @@ class WatchPartyController extends Controller
         $members = DB::table('watch_party_members as m')
             ->leftJoin('users as u', 'u.id', '=', 'm.user_id')
             ->where('m.room_id', $room->id)
+            ->whereNull('m.banned_at')
             ->where('m.last_seen_at', '>=', $now->copy()->subSeconds(45))
-            ->select(['m.user_id', 'm.role', 'm.is_ready', 'm.buffered_seconds', 'u.name', 'u.handle'])
+            ->select(['m.user_id', 'm.role', 'm.is_ready', 'm.buffered_seconds', 'm.muted_until', 'u.name', 'u.handle'])
             ->get();
 
         $messagesQuery = DB::table('watch_party_messages as msg')
@@ -1107,9 +1387,10 @@ class WatchPartyController extends Controller
                     $phase = 'playing';
                     $effectiveSyncUntil = null;
                     $syncRemainingSeconds = 0;
-                    $live['effectiveStatus'] = 'playing';
+                    $nextStatus = $room->mode === 'live_launch' ? 'playing' : 'paused';
+                    $live['effectiveStatus'] = $nextStatus;
                     DB::table('watch_party_rooms')->where('id', $room->id)->update([
-                        'status' => 'playing',
+                        'status' => $nextStatus,
                         'phase' => 'playing',
                         'sync_lock_until' => null,
                         'sync_overtime_until' => null,
@@ -1121,9 +1402,10 @@ class WatchPartyController extends Controller
                 $phase = 'playing';
                 $effectiveSyncUntil = null;
                 $syncRemainingSeconds = 0;
-                $live['effectiveStatus'] = 'playing';
+                $nextStatus = $room->mode === 'live_launch' ? 'playing' : 'paused';
+                $live['effectiveStatus'] = $nextStatus;
                 DB::table('watch_party_rooms')->where('id', $room->id)->update([
-                    'status' => 'playing',
+                    'status' => $nextStatus,
                     'phase' => 'playing',
                     'sync_lock_until' => null,
                     'sync_overtime_until' => null,
@@ -1161,6 +1443,7 @@ class WatchPartyController extends Controller
             'leaderUserId' => $room->leader_user_id !== null ? (int) $room->leader_user_id : null,
             'leaderHandle' => $leaderHandle,
             'isLeader' => $room->leader_user_id !== null && (int) $room->leader_user_id === $viewerUserId,
+            'isModerator' => $members->contains(fn ($m) => (int) $m->user_id === $viewerUserId && $m->role === 'moderator'),
             'hasPassword' => ! empty($room->password_hash),
             'effectivePositionSeconds' => $live['effectivePositionSeconds'],
             'liveLocked' => $live['liveLocked'],
@@ -1173,6 +1456,8 @@ class WatchPartyController extends Controller
                 'handle' => $m->handle,
                 'role' => $m->role,
                 'isReady' => (bool) $m->is_ready,
+                'bufferedSeconds' => (int) ($m->buffered_seconds ?? 0),
+                'mutedUntil' => $m->muted_until,
             ])->values(),
             'messages' => $messages,
         ];

@@ -98,9 +98,10 @@ func (h *aniriumMeshHub) PublishPartySync(position float64, playing bool, rate f
 	h.mu.RLock()
 	room := h.partyRoom
 	author := h.partyAuthor
+	isHost := h.partyIsHost
 	peers := h.snapshotPeersLocked()
 	h.mu.RUnlock()
-	if room == "" {
+	if room == "" || !isHost {
 		return
 	}
 

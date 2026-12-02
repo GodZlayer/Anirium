@@ -985,6 +985,56 @@
             }, 8000);
         }
 
+        window._lastLiveFeedRefreshAt = Date.now();
+        window._refreshingLiveFeed = false;
+
+        window.refreshLiveCatalogFeed = async function(force = false) {
+            if (window._refreshingLiveFeed) return;
+            const nowMs = Date.now();
+            if (!force && (nowMs - (window._lastLiveFeedRefreshAt || 0)) < 60000) return;
+
+            window._refreshingLiveFeed = true;
+            try {
+                const feedRes = await fetch('/?feed=init', {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/json' }
+                });
+                if (!feedRes.ok) return;
+                const feedData = await feedRes.json();
+                window._lastLiveFeedRefreshAt = Date.now();
+
+                if (feedData.calendar) {
+                    window.calendarData = feedData.calendar;
+                }
+                if (Array.isArray(feedData.featuredRoll) && feedData.featuredRoll.length > 0) {
+                    const filteredRoll = feedData.featuredRoll.filter(item => !(window.isLiteratureItem && window.isLiteratureItem(item)));
+                    if (filteredRoll.length > 0) {
+                        window.heroRoll = filteredRoll;
+                        const activeIdx = Math.min(window.heroIndex || 0, window.heroRoll.length - 1);
+                        if (typeof window.setHeroIndex === 'function') {
+                            window.setHeroIndex(activeIdx);
+                        }
+                    }
+                } else if (typeof window.deriveHeroRollFromCalendar === 'function') {
+                    window.deriveHeroRollFromCalendar();
+                }
+
+                if (window.currentTab === 'calendar' && typeof window.renderCalendarPage === 'function') {
+                    window.renderCalendarPage();
+                }
+                if (window.currentTab === 'launches' && typeof window.renderLaunchesTab === 'function') {
+                    window.renderLaunchesTab();
+                }
+                if (typeof window.scheduleNextHomeRelease === 'function') {
+                    window.scheduleNextHomeRelease();
+                }
+            } catch (err) {
+                console.warn('[Anirium Feed] Falha ao atualizar lançamentos em segundo plano:', err);
+            } finally {
+                window._refreshingLiveFeed = false;
+            }
+        };
+
         window.scheduleNextHomeRelease = function() {
             if (window._nextHomeReleaseTimeout) {
                 clearTimeout(window._nextHomeReleaseTimeout);
@@ -1016,16 +1066,27 @@
 
             const delayMs = Math.max(1000, nextReleaseMs - nowMs);
             window._nextHomeReleaseTimeout = setTimeout(() => {
-                if (typeof window.deriveHeroRollFromCalendar === 'function') {
-                    window.deriveHeroRollFromCalendar();
-                }
-                if (window.currentTab === 'calendar' && typeof window.renderCalendarPage === 'function') {
-                    window.renderCalendarPage();
-                }
-                window.scheduleNextHomeRelease();
+                window.refreshLiveCatalogFeed(true);
             }, delayMs);
         };
         window.scheduleNextHomeRelease();
+
+        // Atualização automática sem precisar recarregar a página (WebSocket primário; polling 5 min apenas se WS offline)
+        if (!window._liveCatalogFeedInterval) {
+            window._liveCatalogFeedInterval = setInterval(() => {
+                if (document.visibilityState === 'visible' && !window._aniriumWsConnected) {
+                    window.refreshLiveCatalogFeed(false);
+                }
+            }, 5 * 60 * 1000);
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && (Date.now() - (window._lastLiveFeedRefreshAt || 0)) >= 120000) {
+                window.refreshLiveCatalogFeed(false);
+            }
+        });
+        window.addEventListener('anirium:sse:catalog.releases.updated', () => {
+            window.refreshLiveCatalogFeed(true);
+        });
 
         // CONTROLE DE VISIBILIDADE DAS PÍLULAS DA NAVBAR (Aparecem só ao focar na busca ou abrir o Explorar)
         window.showExploreFilters = function() {
@@ -3669,7 +3730,12 @@
                 const epNum = msg.episode;
                 const targetSec = Math.floor(Number(msg.currentTime) || 0);
                 const durSec = Math.floor(Number(msg.duration) || 0);
-                const isEpCompleted = durSec > 60 && (targetSec / durSec >= 0.85 || targetSec >= durSec - 90);
+                const prevStatus = epId && window.userPreferences && window.userPreferences[epId]
+                    ? String(window.userPreferences[epId].status || '')
+                    : '';
+                const isEpCompleted = prevStatus === 'completed'
+                    || (durSec > 60 && (targetSec / durSec >= 0.78 || targetSec >= Math.max(60, durSec - 300)))
+                    || (durSec <= 0 && targetSec >= 1080);
                 const resolvedStatus = isEpCompleted ? 'completed' : 'watching';
 
                 if (targetSec >= 0) {
@@ -3698,22 +3764,30 @@
                         }
                     }
                     if (window.currentUser) {
-                        try {
-                            fetch('/api/entity/preference', {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json',
-                                    'Accept': 'application/json',
-                                    'X-CSRF-TOKEN': '{{ csrf_token() }}'
-                                },
-                                body: JSON.stringify({
-                                    target_id: epId,
-                                    target_type: 'episode',
-                                    progress_seconds: targetSec,
-                                    status: resolvedStatus
-                                })
-                            }).catch(() => {});
-                        } catch (e) {}
+                        const nowMs = Date.now();
+                        const lastSync = window._lastProgressHttpSync || { epId: null, at: 0, status: null };
+                        const shouldPostProgress = lastSync.epId !== epId
+                            || (isEpCompleted && lastSync.status !== 'completed')
+                            || (nowMs - lastSync.at) >= 15000;
+                        if (shouldPostProgress) {
+                            window._lastProgressHttpSync = { epId, at: nowMs, status: resolvedStatus };
+                            try {
+                                fetch('/api/entity/preference', {
+                                    method: 'POST',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'Accept': 'application/json',
+                                        'X-CSRF-TOKEN': '{{ csrf_token() }}'
+                                    },
+                                    body: JSON.stringify({
+                                        target_id: epId,
+                                        target_type: 'episode',
+                                        progress_seconds: targetSec,
+                                        status: resolvedStatus
+                                    })
+                                }).catch(() => {});
+                            } catch (e) {}
+                        }
                     }
                 }
             } else if (msg.type === 'anirium:player:request-token-renewal') {
@@ -4120,17 +4194,99 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 emit('comment.posted', payload);
             }
 
+            let ws = null;
+            let wsReconnectTimer = null;
+
+            function connectWebSocket(scope = {}) {
+                const reverbKey = @json(config('reverb.apps.apps.0.key') ?: env('REVERB_APP_KEY', ''));
+                if (!reverbKey || typeof WebSocket === 'undefined') {
+                    return false;
+                }
+                if (ws) {
+                    try { ws.close(); } catch {}
+                    ws = null;
+                }
+                if (wsReconnectTimer) {
+                    clearTimeout(wsReconnectTimer);
+                    wsReconnectTimer = null;
+                }
+
+                try {
+                    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                    const wsUrl = `${wsProto}//${window.location.host}/app/${encodeURIComponent(reverbKey)}?protocol=7&client=anirium-app&version=1.0&flash=false`;
+                    const sock = new WebSocket(wsUrl);
+                    ws = sock;
+
+                    const subscribePublic = (channel) => {
+                        if (sock.readyState === WebSocket.OPEN) {
+                            sock.send(JSON.stringify({ event: 'pusher:subscribe', data: { channel } }));
+                        }
+                    };
+
+                    sock.onmessage = (evt) => {
+                        try {
+                            const msg = JSON.parse(evt.data);
+                            if (msg.event === 'pusher:connection_established') {
+                                window._aniriumWsConnected = true;
+                                subscribePublic('catalog.releases');
+                                if (scope.entityType && scope.entityId) {
+                                    subscribePublic(`entity.${scope.entityType}.${scope.entityId}`);
+                                }
+                                return;
+                            }
+                            if (msg.event === 'pusher:ping') {
+                                sock.send(JSON.stringify({ event: 'pusher:pong', data: {} }));
+                                return;
+                            }
+                            const payload = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
+                            if (msg.event === 'catalog.releases.updated') {
+                                emit('catalog.releases.updated', payload);
+                            } else if (msg.event === 'comment.posted' || msg.event === 'App\\Events\\EntityCommentPosted') {
+                                handleCommentPosted(payload);
+                            }
+                        } catch {}
+                    };
+
+                    sock.onclose = () => {
+                        if (ws === sock) {
+                            window._aniriumWsConnected = false;
+                            wsReconnectTimer = setTimeout(() => connectWebSocket(scope), 5000);
+                        }
+                    };
+
+                    sock.onerror = () => {
+                        window._aniriumWsConnected = false;
+                    };
+
+                    return true;
+                } catch {
+                    window._aniriumWsConnected = false;
+                    return false;
+                }
+            }
+
             function connect(scope = {}) {
-                if (typeof EventSource === 'undefined') return;
                 const scopeKey = `${scope.entityType || ''}:${scope.entityId || ''}:${scope.roomCode || ''}`;
-                if (source && scopeKey === currentScopeKey && source.readyState !== EventSource.CLOSED) {
+                if (scopeKey === currentScopeKey && (window._aniriumWsConnected || (source && source.readyState !== EventSource.CLOSED))) {
                     return;
                 }
+                currentScopeKey = scopeKey;
+
+                // 1. WebSocket primário (Laravel Reverb via /app)
+                if (connectWebSocket(scope)) {
+                    if (source) {
+                        try { source.close(); } catch {}
+                        source = null;
+                    }
+                    return;
+                }
+
+                // 2. Fallback SSE legado apenas se WebSocket não estiver disponível
+                if (typeof EventSource === 'undefined') return;
                 if (source) {
                     try { source.close(); } catch {}
                     source = null;
                 }
-                currentScopeKey = scopeKey;
                 source = new EventSource(buildUrl(scope));
 
                 source.addEventListener('preference.confirmed', (e) => {
@@ -4506,29 +4662,39 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 if (drawer) return drawer;
                 drawer = document.createElement('aside');
                 drawer.id = 'anirium-wp-drawer';
-                drawer.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99990;width:320px;max-width:92vw;border-radius:16px;border:1px solid rgba(139,92,246,0.35);background:rgba(13,13,19,0.96);color:#f4f4f5;display:none;flex-direction:column;overflow:hidden;box-shadow:0 25px 50px -12px rgba(0,0,0,0.8);';
+                drawer.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99990;width:320px;height:420px;max-width:92vw;border-radius:16px;border:1px solid rgba(139,92,246,0.35);background:rgba(13,13,19,0.96);color:#f4f4f5;display:none;flex-direction:column;overflow:hidden;box-shadow:0 25px 50px -12px rgba(0,0,0,0.8);';
                 drawer.innerHTML = `
-                    <div class="flex items-center justify-between px-4 py-3 border-b border-white/10 bg-violet-950/30">
+                    <div class="flex items-center justify-between px-4 py-3 border-b border-white/10 bg-violet-950/30 shrink-0">
                         <div class="min-w-0">
                             <div class="flex items-center gap-2">
                                 <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
                                 <span id="wp-drawer-title" class="text-xs font-bold text-white truncate">Watch Party</span>
                                 <span id="wp-drawer-badge" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300">P2P</span>
                             </div>
-                            <div id="wp-drawer-meta" class="text-[11px] text-zinc-400 truncate mt-0.5">Sincronizado via anirium-service</div>
+                            <button type="button" id="wp-drawer-meta" class="text-[11px] text-violet-300 hover:text-white underline decoration-dotted truncate mt-0.5 text-left" title="Ver presentes na sala">1 na sala ▾</button>
                         </div>
                         <div class="flex items-center gap-1.5 shrink-0">
                             <button type="button" id="wp-copy-link" title="Copiar link da sala" class="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white">Link</button>
                             <button type="button" id="wp-leave-btn" title="Sair da sala" class="px-2 py-1 rounded-lg bg-red-600/80 hover:bg-red-500 text-[11px] font-semibold text-white">Sair</button>
                         </div>
                     </div>
-                    <div id="wp-messages-list" class="h-56 overflow-y-auto px-3.5 py-2.5 space-y-2 text-xs"></div>
-                    <form id="wp-chat-form" class="flex gap-1.5 p-2.5 border-t border-white/10 bg-black/40">
+                    <div id="wp-drawer-members" class="hidden flex-1 overflow-y-auto px-3.5 py-2.5 space-y-1.5 text-xs bg-[#0c0c12]"></div>
+                    <div id="wp-messages-list" class="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-xs"></div>
+                    <form id="wp-chat-form" class="flex gap-1.5 p-2.5 border-t border-white/10 bg-black/40 shrink-0">
                         <input id="wp-chat-input" type="text" maxlength="500" placeholder="Mensagem na sala..." class="flex-1 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-500">
                         <button type="submit" class="rounded-lg bg-violet-600 hover:bg-violet-500 px-3 py-1.5 text-xs font-semibold text-white">Enviar</button>
                     </form>
                 `;
                 document.body.appendChild(drawer);
+                drawer.querySelector('#wp-drawer-meta')?.addEventListener('click', () => {
+                    const memBox = drawer.querySelector('#wp-drawer-members');
+                    const msgBox = drawer.querySelector('#wp-messages-list');
+                    if (!memBox || !msgBox) return;
+                    const showingMembers = !memBox.classList.contains('hidden');
+                    memBox.classList.toggle('hidden', showingMembers);
+                    msgBox.classList.toggle('hidden', !showingMembers);
+                    if (!showingMembers && activeRoom) renderMembersList(activeRoom);
+                });
 
                 drawer.querySelector('#wp-copy-link')?.addEventListener('click', () => {
                     if (!activeCode) return;
@@ -4603,7 +4769,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                                 <span id="wp-theater-phase-badge" class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 shrink-0">SYNC P2P</span>
                             </div>
                             <div class="flex items-center gap-2 shrink-0">
-                                <div class="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] font-mono text-amber-300" title="Avaliar episódio">
+                                <div id="wp-theater-score-wrap" class="hidden items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] font-mono text-amber-300" title="Avaliar episódio">
                                     <span>★</span>
                                     <select id="wp-theater-score" class="bg-transparent text-white outline-none cursor-pointer text-[11px]">
                                         <option value="" class="bg-[#0c0c12]">Nota</option>
@@ -4615,7 +4781,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                                         <option value="5" class="bg-[#0c0c12]">5</option>
                                     </select>
                                 </div>
-                                <button type="button" id="wp-theater-fav" title="Favoritar episódio" class="px-2.5 py-1 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-pink-500/20 text-xs text-zinc-200 hover:text-pink-300 transition">♡ Favorito</button>
+                                <button type="button" id="wp-theater-fav" title="Favoritar episódio" class="hidden px-2.5 py-1 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-pink-500/20 text-xs text-zinc-200 hover:text-pink-300 transition">♡ Favorito</button>
                                 <button type="button" id="wp-theater-leave" class="px-3 py-1.5 rounded-lg bg-red-600/90 hover:bg-red-500 text-xs font-semibold text-white shrink-0">Sair da Sala</button>
                             </div>
                         </div>
@@ -4654,8 +4820,9 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     <aside class="w-full lg:w-80 h-64 lg:h-full border-t lg:border-t-0 lg:border-l border-white/10 bg-[#0d0d13] flex flex-col shrink-0">
                         <div class="px-4 py-3 border-b border-white/10 flex items-center justify-between">
                             <span class="text-xs font-bold text-white">Chat da Sala</span>
-                            <span id="wp-theater-members" class="text-[11px] font-mono text-zinc-400">1 na sala</span>
+                            <button type="button" id="wp-theater-members" class="text-[11px] font-mono text-violet-300 hover:text-white underline decoration-dotted" title="Ver presentes na sala">1 na sala ▾</button>
                         </div>
+                        <div id="wp-theater-members-panel" class="hidden flex-1 overflow-y-auto px-3.5 py-2.5 space-y-1.5 text-xs bg-[#0d0d13]"></div>
                         <div id="wp-theater-messages" class="flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2 text-xs"></div>
                         <form id="wp-theater-chat-form" class="flex gap-1.5 p-2.5 border-t border-white/10 bg-black/40">
                             <input id="wp-theater-chat-input" type="text" maxlength="500" placeholder="Mensagem na sala..." class="flex-1 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-violet-500">
@@ -4666,6 +4833,15 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 document.body.appendChild(modal);
                 modal.querySelector('#wp-theater-leave')?.addEventListener('click', () => leaveRoom());
                 modal.querySelector('#wp-stabilize-leave')?.addEventListener('click', () => leaveRoom());
+                modal.querySelector('#wp-theater-members')?.addEventListener('click', () => {
+                    const memBox = modal.querySelector('#wp-theater-members-panel');
+                    const msgBox = modal.querySelector('#wp-theater-messages');
+                    if (!memBox || !msgBox) return;
+                    const showingMembers = !memBox.classList.contains('hidden');
+                    memBox.classList.toggle('hidden', showingMembers);
+                    msgBox.classList.toggle('hidden', !showingMembers);
+                    if (!showingMembers && activeRoom) renderMembersList(activeRoom);
+                });
                 modal.querySelector('#wp-theater-chat-form')?.addEventListener('submit', async (e) => {
                     e.preventDefault();
                     const inp = modal.querySelector('#wp-theater-chat-input');
@@ -4675,6 +4851,18 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     await sendMessage(text);
                 });
                 return modal;
+            };
+
+            const resolveRoomEpisodeId = (room) => {
+                if (!room) return null;
+                const direct = room.episodeId || room.episode_id;
+                if (direct) return String(direct);
+                const workId = room.workId || room.work_id;
+                const epNum = room.episodeNumber ?? room.episode_number;
+                if (workId && epNum != null && epNum !== '') {
+                    return `${workId}:ep:${epNum}`;
+                }
+                return null;
             };
 
             const loadEpisodeIntoTheater = async (epId) => {
@@ -4755,6 +4943,126 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 }
             };
 
+            const ensureLeaderSyncOverlay = () => {
+                let el = document.getElementById('wp-leader-stabilizing');
+                const stage = document.getElementById('episode-inline-player-stage');
+                if (el) {
+                    if (stage && el.parentElement !== stage) {
+                        stage.style.position = stage.style.position || 'relative';
+                        el.style.cssText = 'position:absolute;inset:0;z-index:99980;backdrop-filter:blur(12px);border-radius:inherit;';
+                        stage.appendChild(el);
+                    }
+                    return el;
+                }
+                el = document.createElement('div');
+                el.id = 'wp-leader-stabilizing';
+                el.className = 'hidden flex-col items-center justify-center bg-black/90 text-center p-6 gap-3';
+                if (stage) {
+                    stage.style.position = stage.style.position || 'relative';
+                    el.style.cssText = 'position:absolute;inset:0;z-index:99980;backdrop-filter:blur(12px);border-radius:inherit;';
+                } else {
+                    return null;
+                }
+                el.innerHTML = `
+                    <div id="wp-leader-stab-countdown" class="text-5xl font-black font-mono text-violet-400">45s</div>
+                    <div id="wp-leader-stab-heading" class="text-sm font-bold text-white max-w-md">Estabilizando e sincronizando todos via rede torrent P2P...</div>
+                    <div id="wp-leader-stab-sub" class="text-xs font-mono text-zinc-400">Buffer de segurança coletivo: 0s / 180s</div>
+                    <div class="flex items-center gap-2 mt-2">
+                        <button type="button" id="wp-leader-force-start" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-bold text-white shadow-lg">Iniciar Agora (Pular Sync)</button>
+                    </div>
+                    <div class="text-[11px] text-zinc-500 max-w-sm">Quem ainda estiver carregando o buffer entrará sincronizado no tempo atual assim que terminar.</div>
+                `;
+                stage.appendChild(el);
+                el.querySelector('#wp-leader-force-start')?.addEventListener('click', async () => {
+                    if (!activeCode) return;
+                    const btn = el.querySelector('#wp-leader-force-start');
+                    if (btn) btn.textContent = 'Liberando...';
+                    try {
+                        const res = await wpRequest(`/api/watch-party/rooms/${encodeURIComponent(activeCode)}/force-start`, 'POST', { play: false });
+                        if (res?.room) {
+                            activeRoom = { ...res.room, isLeader: true };
+                            renderRoomPhaseUI(activeRoom);
+                        }
+                    } catch (_) {}
+                    if (btn) btn.textContent = 'Iniciar Agora (Pular Sync)';
+                });
+                return el;
+            };
+
+            const moderateMember = async (targetUserId, action, minutes = 5) => {
+                if (!activeCode) return;
+                try {
+                    const res = await wpRequest(`/api/watch-party/rooms/${encodeURIComponent(activeCode)}/moderate`, 'POST', { targetUserId, action, minutes });
+                    if (res?.room) {
+                        const localIsLeader = activeRoom ? Boolean(activeRoom.isLeader) : Boolean(res.room.isLeader);
+                        activeRoom = { ...res.room, isLeader: localIsLeader };
+                        renderRoomPhaseUI(activeRoom);
+                    }
+                } catch (_) {}
+            };
+
+            const renderMembersList = (roomState) => {
+                const boxes = [document.getElementById('wp-drawer-members'), document.getElementById('wp-theater-members-panel')].filter(Boolean);
+                if (boxes.length === 0 || !roomState) return;
+                const members = Array.isArray(roomState.members) ? roomState.members : [];
+                const canMod = Boolean(roomState.isLeader || roomState.isModerator);
+                const isLeader = Boolean(roomState.isLeader);
+                const currentUserId = Number(window.__aniriumUserId || {{ auth()->id() ?? 0 }});
+                const html = members.length === 0
+                    ? '<div class="text-zinc-500">Nenhum participante visível.</div>'
+                    : `<div class="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-2">Presentes (${members.length}) — clique para ações</div>` + members.map((m) => {
+                        const roleBadge = m.role === 'leader'
+                            ? '<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">LÍDER</span>'
+                            : m.role === 'moderator'
+                                ? '<span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9px] font-bold">MOD</span>'
+                                : '<span class="px-1.5 py-0.5 rounded bg-white/10 text-zinc-400 text-[9px]">MEMBRO</span>';
+                        const bufText = `<span class="text-[10px] font-mono text-zinc-400">${Number(m.bufferedSeconds || 0)}s</span>`;
+                        const isSelf = Number(m.userId) === currentUserId;
+                        const canActOn = canMod && !isSelf && m.role !== 'leader' && (isLeader || m.role !== 'moderator');
+                        const safeName = String(m.name || m.handle || 'Usuário')
+                            .replace(/&/g, '&amp;')
+                            .replace(/</g, '&lt;')
+                            .replace(/>/g, '&gt;')
+                            .replace(/"/g, '&quot;')
+                            .replace(/'/g, '&#39;');
+                        const dropdown = canActOn ? `
+                            <div data-wp-user-menu="${m.userId}" class="hidden mt-1.5 pt-1.5 border-t border-white/10 flex flex-wrap gap-1">
+                                ${isLeader ? `<button type="button" data-wp-mod="${m.userId}" data-wp-act="${m.role === 'moderator' ? 'demote_mod' : 'promote_mod'}" class="px-2 py-1 rounded bg-sky-500/20 hover:bg-sky-500/40 text-sky-300 text-[10px] font-semibold">${m.role === 'moderator' ? 'Remover Mod' : 'Tornar Mod'}</button>` : ''}
+                                <button type="button" data-wp-mod="${m.userId}" data-wp-act="timeout" class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/40 text-amber-300 text-[10px] font-semibold">Timeout 5m</button>
+                                <button type="button" data-wp-mod="${m.userId}" data-wp-act="kick" class="px-2 py-1 rounded bg-orange-500/20 hover:bg-orange-500/40 text-orange-300 text-[10px] font-semibold">Kick</button>
+                                <button type="button" data-wp-mod="${m.userId}" data-wp-act="ban" class="px-2 py-1 rounded bg-red-600/30 hover:bg-red-600/60 text-red-300 text-[10px] font-semibold">Banir</button>
+                            </div>
+                        ` : '';
+                        return `
+                            <div class="rounded-lg bg-white/[0.04] px-2.5 py-2">
+                                <button type="button" data-wp-user-toggle="${m.userId}" class="w-full flex items-center justify-between gap-2 text-left ${canActOn ? 'cursor-pointer hover:text-white' : 'cursor-default'}">
+                                    <span class="flex items-center gap-1.5 min-w-0 truncate">${roleBadge}<span class="text-zinc-200 truncate">${safeName}</span></span>
+                                    <span class="flex items-center gap-1.5 shrink-0">${bufText}${canActOn ? '<span class="text-zinc-500">▾</span>' : ''}</span>
+                                </button>
+                                ${dropdown}
+                            </div>
+                        `;
+                    }).join('');
+                for (const box of boxes) {
+                    box.innerHTML = html;
+                    box.querySelectorAll('[data-wp-user-toggle]').forEach((btn) => {
+                        btn.addEventListener('click', () => {
+                            const uid = btn.getAttribute('data-wp-user-toggle');
+                            const menu = box.querySelector(`[data-wp-user-menu="${uid}"]`);
+                            if (menu) menu.classList.toggle('hidden');
+                        });
+                    });
+                    box.querySelectorAll('[data-wp-mod]').forEach((btn) => {
+                        btn.addEventListener('click', (e) => {
+                            e.stopPropagation();
+                            const uid = Number(btn.getAttribute('data-wp-mod'));
+                            const act = btn.getAttribute('data-wp-act');
+                            if (uid && act) void moderateMember(uid, act, 5);
+                        });
+                    });
+                }
+            };
+
             const renderRoomPhaseUI = (roomState) => {
                 if (!roomState) return;
                 const phase = String(roomState.phase || 'playing');
@@ -4777,14 +5085,33 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 }
 
                 if (isLeader) {
+                    renderMembersList(roomState);
+                    const leaderOverlay = ensureLeaderSyncOverlay();
+                    const lCd = leaderOverlay?.querySelector('#wp-leader-stab-countdown');
+                    const lHead = leaderOverlay?.querySelector('#wp-leader-stab-heading');
+                    const lSub = leaderOverlay?.querySelector('#wp-leader-stab-sub');
+                    const targetBuf = Number(roomState.targetBufferSeconds || 180);
+                    if (lHead) {
+                        lHead.textContent = roomState.isOvertime
+                            ? 'Sobretempo de sincronização — aguardando buffer de todos (ou clique em Iniciar Agora)...'
+                            : 'Estabilizando e sincronizando todos via rede torrent P2P...';
+                    }
+                    if (lSub) {
+                        lSub.textContent = `Buffer de segurança coletivo: ${roomState.minBufferedSeconds || 0}s / ${targetBuf}s • ${roomState.readyCount || 0}/${roomState.membersCount || 1} prontos`;
+                    }
+                    if (leaderOverlay) {
+                        leaderOverlay.classList.toggle('hidden', !(isSyncHold && rem > 0));
+                        leaderOverlay.classList.toggle('flex', isSyncHold && rem > 0);
+                    }
                     const meta = document.getElementById('wp-drawer-meta');
                     if (meta) {
                         meta.textContent = isSyncHold && rem > 0
-                            ? `${roomState.membersCount || 1} na sala • Sync ${rem}s (${roomState.minBufferedSeconds || 0}s/180s)`
-                            : `${roomState.membersCount || 1} na sala • Modo Dono de Party`;
+                            ? `${roomState.membersCount || 1} na sala ▾ • Sync ${rem}s (${roomState.minBufferedSeconds || 0}s/${targetBuf}s)`
+                            : `${roomState.membersCount || 1} na sala ▾ • Modo Dono de Party`;
                     }
                     window.__aniriumWatchPartyPhase = isSyncHold && rem > 0 ? phase : 'playing';
                     const leaderLocked = Boolean(isSyncHold && rem > 0);
+                    window.__aniriumWatchPartyLocked = leaderLocked;
                     try {
                         document.querySelectorAll('iframe[src*="player-pro"], iframe#anirium-player-pro-iframe').forEach((f) => {
                             f.contentWindow?.postMessage({
@@ -4796,13 +5123,17 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     } catch {}
                     if (isSyncHold && rem > 0) {
                         let left = rem;
+                        if (lCd) lCd.textContent = `${left}s`;
                         syncCountdownTimer = setInterval(() => {
                             left -= 1;
                             if (left <= 0) {
                                 clearInterval(syncCountdownTimer);
                                 syncCountdownTimer = null;
                                 window.__aniriumWatchPartyPhase = 'playing';
-                                if (meta) meta.textContent = `${roomState.membersCount || 1} na sala • Modo Dono de Party`;
+                                window.__aniriumWatchPartyLocked = false;
+                                leaderOverlay?.classList.add('hidden');
+                                leaderOverlay?.classList.remove('flex');
+                                if (meta) meta.textContent = `${roomState.membersCount || 1} na sala ▾ • Modo Dono de Party`;
                                 document.querySelectorAll('iframe[src*="player-pro"], iframe#anirium-player-pro-iframe').forEach((f) => {
                                     try { f.contentWindow?.postMessage({ type: 'anirium:wp:state', locked: false, phase: 'playing' }, '*'); } catch {}
                                 });
@@ -4812,15 +5143,13 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                                             if (res?.room) {
                                                 activeRoom = { ...res.room, isLeader: true };
                                                 renderRoomPhaseUI(activeRoom);
-                                                if (activeRoom.phase === 'playing') {
-                                                    applyRemotePlayback(activeRoom);
-                                                }
                                             }
                                         })
                                         .catch(() => {});
                                 }
-                            } else if (meta) {
-                                meta.textContent = `${roomState.membersCount || 1} na sala • Sync ${left}s (${roomState.minBufferedSeconds || 0}s/180s)`;
+                            } else {
+                                if (lCd) lCd.textContent = `${left}s`;
+                                if (meta) meta.textContent = `${roomState.membersCount || 1} na sala ▾ • Sync ${left}s (${roomState.minBufferedSeconds || 0}s/${targetBuf}s)`;
                             }
                         }, 1000);
                     }
@@ -4834,7 +5163,13 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     const subEl = modal.querySelector('#wp-stabilize-sub');
                     const leaveOverlayBtn = modal.querySelector('#wp-stabilize-leave');
                     const memEl = modal.querySelector('#wp-theater-members');
-                    if (memEl) memEl.textContent = `${roomState.membersCount || 1} na sala`;
+                    if (memEl) memEl.textContent = `${roomState.membersCount || 1} na sala ▾`;
+                    const hasEp = Boolean(resolveRoomEpisodeId(roomState));
+                    const scoreWrap = modal.querySelector('#wp-theater-score-wrap');
+                    const favBtn = modal.querySelector('#wp-theater-fav');
+                    if (scoreWrap) { scoreWrap.classList.toggle('hidden', !hasEp); scoreWrap.classList.toggle('flex', hasEp); }
+                    if (favBtn) favBtn.classList.toggle('hidden', !hasEp);
+                    renderMembersList(roomState);
 
                     if (headEl) {
                         headEl.textContent = roomState.isOvertime
@@ -4880,6 +5215,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                                             stabEl?.classList.add('hidden');
                                             stabEl?.classList.remove('flex');
                                             window.__aniriumWatchPartyPhase = 'playing';
+                                window.__aniriumWatchPartyLocked = false;
                                         });
                                 }
                             } else {
@@ -4897,7 +5233,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                                 }, '*');
                             } catch {}
                         });
-                        applyRemotePlayback({ ...roomState, phase: 'playing', status: 'playing' });
+                        applyRemotePlayback({ ...roomState, phase: 'playing' });
                     }
                 }
             };
@@ -4910,9 +5246,13 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 window.__aniriumWatchPartyLocked = false;
                 window.__aniriumWatchPartyPhase = '';
                 if (syncCountdownTimer) { clearInterval(syncCountdownTimer); syncCountdownTimer = null; }
+                if (roomHeartbeatTimer) { clearInterval(roomHeartbeatTimer); roomHeartbeatTimer = null; }
                 if (roomEventSource) { roomEventSource.close(); roomEventSource = null; }
+                if (roomSocket) { try { roomSocket.close(); } catch (_) {} roomSocket = null; }
                 const drawer = document.getElementById('anirium-wp-drawer');
                 if (drawer) drawer.remove();
+                const leaderOverlay = document.getElementById('wp-leader-stabilizing');
+                if (leaderOverlay) leaderOverlay.remove();
                 const modal = document.getElementById('anirium-wp-theater-modal');
                 if (modal) modal.remove();
                 try {
@@ -4963,11 +5303,13 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
             };
 
             let roomSocket = null;
+            let roomHeartbeatTimer = null;
             let lastAppliedSeq = 0;
 
             const connectRoomSse = (code) => {
                 if (roomEventSource) { roomEventSource.close(); roomEventSource = null; }
                 if (roomSocket) { try { roomSocket.close(); } catch (_) {} roomSocket = null; }
+                if (roomHeartbeatTimer) { clearInterval(roomHeartbeatTimer); roomHeartbeatTimer = null; }
                 lastAppliedSeq = 0;
 
                 const applyIncomingRoom = (incomingRoom) => {
@@ -4976,16 +5318,21 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     if (seq > 0 && seq < lastAppliedSeq) return;
                     if (seq > 0) lastAppliedSeq = seq;
 
-                    const prevEp = activeRoom?.episodeId || activeRoom?.episode_id;
+                    const prevEp = resolveRoomEpisodeId(activeRoom);
                     const currentUserId = Number(window.__aniriumUserId || {{ auth()->id() ?? 0 }});
                     const derivedLeader = incomingRoom.leaderUserId != null && currentUserId > 0
                         ? Number(incomingRoom.leaderUserId) === currentUserId
                         : (activeRoom ? Boolean(activeRoom.isLeader) : Boolean(incomingRoom.isLeader));
-                    activeRoom = { ...incomingRoom, isLeader: derivedLeader };
+                    const derivedMod = Array.isArray(incomingRoom.members) && currentUserId > 0
+                        ? incomingRoom.members.some((m) => Number(m.userId) === currentUserId && m.role === 'moderator')
+                        : (activeRoom ? Boolean(activeRoom.isModerator) : Boolean(incomingRoom.isModerator));
+                    activeRoom = { ...incomingRoom, isLeader: derivedLeader, isModerator: derivedMod };
                     renderRoomPhaseUI(activeRoom);
-                    const nextEp = activeRoom.episodeId || activeRoom.episode_id;
-                    if (!activeRoom.isLeader && nextEp && nextEp !== prevEp) {
-                        mountTheaterPlayer(activeRoom);
+                    const nextEp = resolveRoomEpisodeId(activeRoom);
+                    const theaterSlot = document.getElementById('wp-theater-player-slot');
+                    const slotEmpty = !theaterSlot || theaterSlot.children.length === 0;
+                    if (!activeRoom.isLeader && nextEp && (nextEp !== prevEp || slotEmpty)) {
+                        void loadEpisodeIntoTheater(nextEp);
                     }
                     const isSyncHold = activeRoom.phase === 'stabilizing' || activeRoom.phase === 'overtime';
                     if (!activeRoom.isLeader || isSyncHold) {
@@ -5053,6 +5400,23 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 es.addEventListener('watch_party.ended', () => {
                     handleRoomEnded();
                 });
+                es.addEventListener('watch_party.moderated', (e) => {
+                    try {
+                        const data = JSON.parse(e.data);
+                        const myId = Number(window.__aniriumUserId || {{ auth()->id() ?? 0 }});
+                        if (Number(data?.targetUserId) === myId) {
+                            if (data.action === 'ban') {
+                                alert('Você foi banido desta sala.');
+                                handleRoomEnded();
+                            } else if (data.action === 'kick') {
+                                alert('Você foi removido (kick) desta sala.');
+                                handleRoomEnded();
+                            } else if (data.action === 'timeout') {
+                                alert(`Você recebeu timeout de ${data.minutes || 5} min no chat.`);
+                            }
+                        }
+                    } catch (_) {}
+                });
                 es.addEventListener('watch_party.message', (e) => {
                     try {
                         const data = JSON.parse(e.data);
@@ -5060,6 +5424,15 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     } catch (_) {}
                 });
                 roomEventSource = es;
+                // 3. Heartbeat periódico (20s) para manter last_seen_at ativo mesmo navegando no catálogo
+                roomHeartbeatTimer = setInterval(() => {
+                    if (!activeCode) return;
+                    wpRequest(`/api/watch-party/rooms/${encodeURIComponent(activeCode)}`)
+                        .then((res) => {
+                            if (res?.room) applyIncomingRoom(res.room);
+                        })
+                        .catch(() => {});
+                }, 20000);
             };
 
             let lastBufferReportAt = 0;
@@ -5068,7 +5441,10 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 if (!msg || typeof msg !== 'object') return;
                 if (msg.type === 'anirium:player:ready' && activeRoom) {
                     renderRoomPhaseUI(activeRoom);
-                    applyRemotePlayback(activeRoom);
+                    const isSyncHold = activeRoom.phase === 'stabilizing' || activeRoom.phase === 'overtime';
+                    if (!activeRoom.isLeader || isSyncHold) {
+                        applyRemotePlayback(activeRoom);
+                    }
                     return;
                 }
                 if (msg.type === 'anirium:wp:playing') {
@@ -5090,7 +5466,10 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                             const localIsLeader = activeRoom ? Boolean(activeRoom.isLeader) : Boolean(res.room.isLeader);
                             activeRoom = { ...res.room, isLeader: localIsLeader };
                             renderRoomPhaseUI(activeRoom);
-                            applyRemotePlayback(activeRoom);
+                            const isSyncHold = activeRoom.phase === 'stabilizing' || activeRoom.phase === 'overtime';
+                            if (!activeRoom.isLeader || isSyncHold) {
+                                applyRemotePlayback(activeRoom);
+                            }
                         }
                     })
                     .catch(() => {});
@@ -5124,18 +5503,20 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     const list = drawer.querySelector('#wp-messages-list');
                     if (list) {
                         list.innerHTML = '';
-                        (data.messages || []).forEach(appendMessage);
+                        seenMessageIds.clear();
+                        (data.room?.messages || data.messages || []).forEach(appendMessage);
                     }
                 } else {
                     const modal = ensureTheaterModal();
                     const list = modal.querySelector('#wp-theater-messages');
                     if (list) {
                         list.innerHTML = '';
-                        (data.messages || []).forEach(appendMessage);
+                        seenMessageIds.clear();
+                        (data.room?.messages || data.messages || []).forEach(appendMessage);
                     }
                 }
 
-                const epId = activeRoom?.episode_id || activeRoom?.episodeId;
+                const epId = resolveRoomEpisodeId(activeRoom);
                 window.__aniriumWatchPartyLocked = !activeRoom?.isLeader || activeRoom?.mode === 'live_launch' || activeRoom?.phase === 'stabilizing';
                 window.__aniriumWatchPartyPhase = String(activeRoom?.phase || 'playing');
                 renderRoomPhaseUI(activeRoom);
@@ -5202,7 +5583,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                         headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf },
                         body: JSON.stringify({
                             action,
-                            positionSeconds: Math.max(0, Math.floor(positionSeconds)),
+                            positionSeconds: Math.max(0, Number(Number(positionSeconds || 0).toFixed(2))),
                             ...extra,
                         }),
                     });
@@ -5222,11 +5603,19 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
 
             async function sendMessage(body) {
                 if (!activeCode) return;
-                await fetch(`/api/watch-party/rooms/${encodeURIComponent(activeCode)}/messages`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf },
-                    body: JSON.stringify({ body }),
-                }).catch(() => {});
+                try {
+                    const res = await fetch(`/api/watch-party/rooms/${encodeURIComponent(activeCode)}/messages`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf },
+                        body: JSON.stringify({ body }),
+                    });
+                    if (!res.ok) {
+                        const data = await res.json().catch(() => ({}));
+                        alert(data.message || 'Não foi possível enviar a mensagem no chat.');
+                    }
+                } catch (_) {
+                    alert('Erro de conexão ao enviar mensagem no chat.');
+                }
             }
 
             async function leaveRoom() {
@@ -5259,7 +5648,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                         child.style.display = 'none';
                     }
                 });
-                drawer.style.cssText = 'position:relative;width:100%;height:420px;border-radius:16px;border:1px solid rgba(139,92,246,0.35);background:rgba(13,13,19,0.96);color:#f4f4f5;display:flex;flex-direction:column;overflow:hidden;';
+                drawer.style.cssText = 'position:relative;width:100%;height:100%;min-height:100%;flex:1;border-radius:16px;border:1px solid rgba(139,92,246,0.35);background:rgba(13,13,19,0.96);color:#f4f4f5;display:flex;flex-direction:column;overflow:hidden;';
                 discContainer.appendChild(drawer);
             };
 
@@ -5287,7 +5676,21 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
             const urlParams = new URLSearchParams(window.location.search);
             const partyCode = urlParams.get('party');
             if (partyCode) {
-                window.AniriumWatchParty?.openRoom(partyCode, urlParams.get('partyPass') || '');
+                let pendingPass = '';
+                try {
+                    const storageKey = `anirium:wp:pendingPass:${partyCode}`;
+                    pendingPass = sessionStorage.getItem(storageKey) || '';
+                    if (pendingPass) sessionStorage.removeItem(storageKey);
+                } catch (_) {}
+                if (!pendingPass && urlParams.has('partyPass')) {
+                    pendingPass = urlParams.get('partyPass') || '';
+                    try {
+                        const cleanUrl = new URL(window.location.href);
+                        cleanUrl.searchParams.delete('partyPass');
+                        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+                    } catch (_) {}
+                }
+                window.AniriumWatchParty?.openRoom(partyCode, pendingPass);
             }
             const initialTab = urlParams.get('tab');
             if (initialTab && ['home', 'explore', 'calendar'].includes(initialTab)) {

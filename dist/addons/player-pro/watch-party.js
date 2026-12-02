@@ -225,6 +225,7 @@
             } catch {}
         });
         state.sseSource = es;
+        state.pollTimer = window.setInterval(pollRoom, 20000);
     }
 
     function stopPolling() {
