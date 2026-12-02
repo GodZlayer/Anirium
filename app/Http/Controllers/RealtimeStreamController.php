@@ -124,7 +124,7 @@ class RealtimeStreamController extends Controller
                     $lastPingAt = microtime(true);
                 }
 
-                usleep(400000);
+                usleep(100000);
             }
         }, 200, [
             'Content-Type' => 'text/event-stream; charset=UTF-8',

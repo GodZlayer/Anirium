@@ -189,19 +189,19 @@ class WatchPartyTest extends TestCase
         ]);
 
         DB::table('watch_party_members')->insert([
-            ['room_id' => $roomId, 'user_id' => $userA->id, 'role' => 'member', 'is_ready' => false, 'buffered_seconds' => 185, 'last_seen_at' => now(), 'created_at' => now(), 'updated_at' => now()],
-            ['room_id' => $roomId, 'user_id' => $userB->id, 'role' => 'member', 'is_ready' => false, 'buffered_seconds' => 90, 'last_seen_at' => now(), 'created_at' => now(), 'updated_at' => now()],
+            ['room_id' => $roomId, 'user_id' => $userA->id, 'role' => 'member', 'is_ready' => false, 'buffered_seconds' => 20, 'last_seen_at' => now(), 'created_at' => now(), 'updated_at' => now()],
+            ['room_id' => $roomId, 'user_id' => $userB->id, 'role' => 'member', 'is_ready' => false, 'buffered_seconds' => 5, 'last_seen_at' => now(), 'created_at' => now(), 'updated_at' => now()],
         ]);
 
-        // 1. User B has < 180s -> room enters overtime (+60s max)
+        // 1. User B has < 15s -> room enters overtime
         $this->actingAs($userA)->getJson('/api/watch-party/rooms/OVRTIME1')
             ->assertOk()
             ->assertJsonPath('room.phase', 'overtime')
             ->assertJsonPath('room.isOvertime', true)
-            ->assertJsonPath('room.minBufferedSeconds', 90);
+            ->assertJsonPath('room.minBufferedSeconds', 5);
 
-        // 2. User B reports >= 180s -> overtime ends immediately and room flips to playing
-        $this->actingAs($userB)->postJson('/api/watch-party/rooms/OVRTIME1/ready', ['bufferedSeconds' => 185])
+        // 2. User B reports >= 15s -> overtime ends immediately and room flips to playing
+        $this->actingAs($userB)->postJson('/api/watch-party/rooms/OVRTIME1/ready', ['bufferedSeconds' => 20])
             ->assertOk()
             ->assertJsonPath('room.phase', 'playing')
             ->assertJsonPath('room.isOvertime', false);

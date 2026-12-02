@@ -5374,9 +5374,23 @@
                 const targetPos = Number(msg.positionSeconds ?? 0);
                 state.wpSuppressLeaderControlUntil = Date.now() + 900;
                 const currentEpPos = typeof getEpisodeTime === 'function' ? (getEpisodeTime() || 0) : (dom.video.currentTime || 0);
-                if (Number.isFinite(targetPos) && Math.abs(currentEpPos - targetPos) > 1.2) {
+                const drift = targetPos - currentEpPos;
+                if (Number.isFinite(targetPos) && Math.abs(drift) > 0.45) {
                     const offset = currentEpPos - (dom.video.currentTime || 0);
-                    try { dom.video.currentTime = Math.max(0, targetPos - offset); } catch {}
+                    try {
+                        dom.video.playbackRate = 1.0;
+                        dom.video.currentTime = Math.max(0, targetPos - offset);
+                    } catch {}
+                } else if (Number.isFinite(targetPos) && !isSyncHold && (msg.status === 'playing' || msg.isPlaying === true) && Math.abs(drift) > 0.15) {
+                    try {
+                        dom.video.playbackRate = drift > 0 ? 1.06 : 0.94;
+                        clearTimeout(state.wpRateResetTimer);
+                        state.wpRateResetTimer = setTimeout(() => {
+                            try { if (dom.video) dom.video.playbackRate = 1.0; } catch {}
+                        }, 1500);
+                    } catch {}
+                } else if (dom.video.playbackRate !== 1.0) {
+                    try { dom.video.playbackRate = 1.0; } catch {}
                 }
                 state.wpDesiredPlaying = !isSyncHold && (msg.status === 'playing' || msg.isPlaying === true);
                 if (isSyncHold || msg.status === 'paused' || msg.isPlaying === false) {

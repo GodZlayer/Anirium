@@ -5271,10 +5271,15 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
 
             const applyRemotePlayback = (roomState) => {
                 if (!roomState) return;
-                const targetPos = Number(roomState.effectivePositionSeconds ?? roomState.position_seconds ?? roomState.positionSeconds ?? 0);
+                const rawPos = Number(roomState.effectivePositionSeconds ?? roomState.position_seconds ?? roomState.positionSeconds ?? 0);
                 const status = String(roomState.status || (roomState.isPlaying ? 'playing' : 'paused'));
                 const isSyncHold = roomState.phase === 'stabilizing' || roomState.phase === 'overtime';
                 const isPlaying = !isSyncHold && status === 'playing';
+                const clockOffset = Number(window.__aniriumServerClockOffsetMs || 0);
+                const ageSec = (isPlaying && roomState.serverTimeMs)
+                    ? Math.max(0, Math.min(5, ((Date.now() + clockOffset) - Number(roomState.serverTimeMs)) / 1000))
+                    : 0;
+                const targetPos = Math.max(0, rawPos + ageSec);
                 applyingRemoteSync = true;
                 try {
                     document.querySelectorAll('iframe[src*="player-pro"], iframe#anirium-player-pro-iframe').forEach((iframe) => {
@@ -5293,7 +5298,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                     });
                     const vid = document.querySelector('video');
                     if (vid) {
-                        if (Math.abs((vid.currentTime || 0) - targetPos) > 1.5) vid.currentTime = targetPos;
+                        if (Math.abs((vid.currentTime || 0) - targetPos) > 0.45) vid.currentTime = targetPos;
                         if (isPlaying && vid.paused) vid.play().catch(() => {});
                         if (!isPlaying && !vid.paused) vid.pause();
                     }

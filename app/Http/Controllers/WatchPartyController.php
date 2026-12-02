@@ -551,14 +551,14 @@ class WatchPartyController extends Controller
                 ->update(['muted_until' => $leaderRule->muted_until, 'updated_at' => now()]);
         }
 
-        // Em sala privada: ao entrar um novo participante com episódio ativo, pausa todos e entra em modo sync por 45s
+        // Em sala privada: ao entrar um novo participante com episódio ativo, breve sync de 8s
         if (! $isLeader && $room->mode !== 'live_launch' && ! empty($room->episode_id)) {
             $now = now();
             $live = $this->computeLiveState($room, $now);
             DB::table('watch_party_rooms')->where('id', $room->id)->update([
                 'status' => 'paused',
                 'phase' => 'stabilizing',
-                'sync_lock_until' => $now->copy()->addSeconds(45),
+                'sync_lock_until' => $now->copy()->addSeconds(8),
                 'playback_position_seconds' => $live['effectivePositionSeconds'],
                 'playback_updated_at' => $now,
                 'updated_at' => $now,
@@ -720,8 +720,8 @@ class WatchPartyController extends Controller
                 $targetPos = (float) ($validated['positionSeconds'] ?? $currentPos);
                 $updates['playback_position_seconds'] = $targetPos;
                 $updates['live_edge_seconds'] = max((float) $room->live_edge_seconds, $targetPos);
-                $updates['phase'] = 'stabilizing';
-                $updates['sync_lock_until'] = $now->copy()->addSeconds(15);
+                $updates['phase'] = 'playing';
+                $updates['sync_lock_until'] = null;
                 $updates['sync_overtime_until'] = null;
                 break;
 
@@ -733,7 +733,7 @@ class WatchPartyController extends Controller
                 $updates['episode_number'] = $validated['episodeNumber'] ?? $room->episode_number;
                 $updates['status'] = $room->mode === 'live_launch' ? 'playing' : 'paused';
                 $updates['phase'] = 'stabilizing';
-                $updates['sync_lock_until'] = $now->copy()->addSeconds(60);
+                $updates['sync_lock_until'] = $now->copy()->addSeconds(12);
                 $updates['sync_overtime_until'] = null;
                 $updates['playback_position_seconds'] = 0;
                 $updates['live_edge_seconds'] = 0;
@@ -1061,7 +1061,7 @@ class WatchPartyController extends Controller
         return response()->json(['status' => 'left']);
     }
 
-    private const TARGET_BUFFER_SECONDS = 180;
+    private const TARGET_BUFFER_SECONDS = 15;
 
     private const OVERTIME_STAGE_1_SECONDS = 300; // +5 min
 
@@ -1277,7 +1277,7 @@ class WatchPartyController extends Controller
         $basePos = (float) ($room->playback_position_seconds ?? 0);
         $elapsed = 0.0;
         if ($room->status === 'playing' && ! empty($room->playback_updated_at)) {
-            $elapsed = max(0.0, (float) Carbon::parse($room->playback_updated_at)->diffInSeconds($now, false));
+            $elapsed = max(0.0, Carbon::parse($room->playback_updated_at)->diffInMilliseconds($now, false) / 1000.0);
         }
         $effective = $basePos + $elapsed;
         $effectiveStatus = (string) $room->status;
