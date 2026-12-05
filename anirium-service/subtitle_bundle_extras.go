@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"testing"
 	"time"
 )
 
@@ -23,7 +24,36 @@ func subtitleLanguagePriority(lang string) int {
 	}
 }
 
+func externalSubtitleURLMap() map[string]string {
+	swarmMu.RLock()
+	defer swarmMu.RUnlock()
+	if len(externalSubtitles) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(externalSubtitles))
+	for index, remote := range externalSubtitles {
+		out[fmt.Sprintf("external-%d-%d", playbackGeneration, index)] = remote.URL
+	}
+	return out
+}
+
 func (b *subtitleBundle) startExtras(tracks []SubtitleTrack) {
+	activeID := ""
+	if len(tracks) > 0 {
+		// Resolve active subtitle before acquiring b.mu to preserve strict lock
+		// hierarchy (swarmMu -> b.mu) and avoid ABBA deadlocks with telemetry/manifest.
+		activeID = activeSubtitleTrackID()
+	}
+	var savedSubs []persistedSubtitleBlock
+	var extURLs map[string]string
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && len(tracks) > 0 {
+		if epKey := currentEpisodeRetentionKey(); epKey != "" {
+			savedSubs = globalEpisodeStorage.loadSubtitles(epKey)
+			if len(savedSubs) > 0 {
+				extURLs = externalSubtitleURLMap()
+			}
+		}
+	}
 	b.mu.Lock()
 	added := false
 	for _, track := range tracks {
@@ -36,12 +66,14 @@ func (b *subtitleBundle) startExtras(tracks []SubtitleTrack) {
 		b.revision++
 		state := &bundledSubtitle{ID: track.ID, Language: track.Language, Title: track.Title, Status: "preparing", Alignment: "unverified", Parts: []subtitlePart{}, track: track, revision: b.revision}
 		b.tracks[track.ID] = state
+		if len(savedSubs) > 0 && b.hydratePersistedTrackLocked(state, savedSubs, extURLs[track.ID]) && state.Complete {
+			continue
+		}
 		b.extraPending = append(b.extraPending, state)
 		b.workers.Add(1)
 		added = true
 	}
 	if added {
-		activeID := activeSubtitleTrackID()
 		sort.SliceStable(b.extraPending, func(i, j int) bool {
 			if activeID != "" {
 				if b.extraPending[i].ID == activeID && b.extraPending[j].ID != activeID {
@@ -124,18 +156,33 @@ func (b *subtitleBundle) loadExtra(state *bundledSubtitle) {
 		"complete": true,
 	})
 	pushCompleteSubtitleToSubscribers(trackID, content, alignment)
-	if epKey := currentEpisodeRetentionKey(); epKey != "" {
-		blk := persistedSubtitleBlock{
-			TrackID:  trackID,
-			Language: lang,
-			Title:    state.Title,
-			Start:    0,
-			End:      86400,
-			Complete: true,
-			VTT:      content,
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		if epKey := currentEpisodeRetentionKey(); epKey != "" {
+			kind := "external"
+			srcHash := ""
+			extURL := ""
+			if state.track.Source != "" {
+				kind = "sidecar"
+				srcHash = sourceStorageKey(state.track.Source)
+			} else {
+				extURL = externalSubtitleURLMap()[trackID]
+			}
+			blk := persistedSubtitleBlock{
+				TrackID:     trackID,
+				Language:    lang,
+				Title:       state.Title,
+				Kind:        kind,
+				SourceHash:  srcHash,
+				FilePath:    state.track.FilePath,
+				ExternalURL: extURL,
+				Start:       0,
+				End:         86400,
+				Complete:    true,
+				VTT:         content,
+			}
+			go globalEpisodeRetention.saveEpisodeSubtitle(epKey, blk)
+			go globalEpisodeStorage.saveSubtitle(epKey, blk)
 		}
-		go globalEpisodeRetention.saveEpisodeSubtitle(epKey, blk)
-		go globalEpisodeStorage.saveSubtitle(epKey, blk)
 	}
 }
 

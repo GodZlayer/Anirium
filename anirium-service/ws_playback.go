@@ -84,15 +84,20 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	if ctx.Err() != nil {
 		return playbackPrepareOutcome{}
 	}
+	epKey := resolveEpisodeCacheKey(input)
 	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
 		swarmMu.RLock()
 		canReuse := playbackContext != nil && playbackContext.Err() == nil && len(activeLinks) > 0 && (
 			(input.CatalogIdentity.EpisodeID != "" && input.CatalogIdentity.EpisodeID == currentCatalogIdentity.EpisodeID) ||
-			(input.CatalogIdentity.WorkID != "" && input.CatalogIdentity.WorkID == currentCatalogIdentity.WorkID && input.Episode == requestedEpisode.Episode && input.Season == requestedEpisode.Season))
+			(input.CatalogIdentity.WorkID != "" && input.CatalogIdentity.WorkID == currentCatalogIdentity.WorkID && input.Episode == requestedEpisode.Episode && input.Season == requestedEpisode.Season) ||
+			(epKey != "" && currentEpisodeKey != "" && epKey == currentEpisodeKey))
 		existingGen := playbackGeneration
 		existingSources := len(activeLinks)
 		existingIdentity := currentCatalogIdentity
 		existingReady := len(currentMixQualities) > 0
+		qualitiesCopy := append([]string(nil), currentMixQualities...)
+		audioCandidatesCopy := append([]AudioCandidate(nil), selectedAudioCandidates...)
+		episodeDuration := playbackEpisodeDurationLocked()
 		swarmMu.RUnlock()
 		if canReuse {
 			ticket, ticketErr := issuePlaybackGrant(input.Token, input.DeviceID, authorization.AccountID, authorization.PlayerSessionID)
@@ -101,7 +106,84 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 				slot.mu.Lock()
 				slot.CatalogIdentity = existingIdentity
 				slot.mu.Unlock()
-				appendLog(fmt.Sprintf("Playback prepare reused active session gen=%d sources=%d ready=%t", existingGen, existingSources, existingReady))
+				appendLog(fmt.Sprintf("Playback prepare reused active session gen=%d epKey=%s sources=%d ready=%t", existingGen, epKey, existingSources, existingReady))
+				if autoStart != nil && autoStart.Enabled && existingReady && os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") == "1" {
+					targetPos := 0.0
+					if isFiniteWindowPosition(autoStart.ResumePosition) && autoStart.ResumePosition > 2 {
+						pos := math.Floor(autoStart.ResumePosition/4) * 4
+						if episodeDuration > 8 && pos >= episodeDuration-4 {
+							pos = math.Floor(math.Max(0, episodeDuration-8)/4) * 4
+						}
+						if pos >= 0 {
+							targetPos = pos
+						}
+					}
+					ordered := selectVariantQualities(qualitiesCopy)
+					if len(ordered) > 0 {
+						chosenQuality := ordered[0]
+						if autoStart.PreferredQuality != "" && containsString(qualitiesCopy, autoStart.PreferredQuality) {
+							chosenQuality = autoStart.PreferredQuality
+						}
+						chosenAudio := ""
+						if len(audioCandidatesCopy) > 0 {
+							chosenAudio = audioCandidatesCopy[0].Language
+							for _, candidate := range audioCandidatesCopy {
+								if candidate.Language == "jpn" {
+									chosenAudio = "jpn"
+								}
+							}
+							if autoStart.PreferredAudio != "" {
+								for _, candidate := range audioCandidatesCopy {
+									if candidate.Language == autoStart.PreferredAudio {
+										chosenAudio = candidate.Language
+										break
+									}
+								}
+							}
+						}
+						swarmMu.Lock()
+						_, minRetained, cachedEnd, hasReadyTL := activeContinuousWindowRangeLocked()
+						sameMedia := currentPlaybackWindow != nil && currentPlaybackWindow.ctx.Err() == nil &&
+							currentPlaybackWindow.Quality == chosenQuality &&
+							(currentPlaybackWindow.Audio == "" || chosenAudio == "" || currentPlaybackWindow.Audio == chosenAudio)
+						coversTarget := sameMedia && hasReadyTL && targetPos >= minRetained-0.05 && targetPos < cachedEnd-0.5
+						if !coversTarget && sameMedia && currentPlaybackWindow.Status == "preparing" && math.Abs(currentPlaybackWindow.Start-targetPos) < 0.05 {
+							coversTarget = true
+						}
+						if !coversTarget {
+							if restoreParkedPlaybackTimelineLocked(chosenQuality, chosenAudio, targetPos) {
+								coversTarget = true
+							}
+						}
+						swarmMu.Unlock()
+						if !coversTarget {
+							go func(gen uint64, q, a string, startPos float64) {
+								preparePlaybackMu.Lock()
+								defer preparePlaybackMu.Unlock()
+								swarmMu.Lock()
+								if playbackShuttingDown || gen != playbackGeneration || playbackContext.Err() != nil || !containsString(currentMixQualities, q) {
+									swarmMu.Unlock()
+									return
+								}
+								applied := applyPlaybackSessionCommandLocked(playbackSessionCommand{
+									Action:        "seek",
+									Quality:       q,
+									Audio:         a,
+									Position:      startPos,
+									Playing:       true,
+									BufferSeconds: 30,
+								})
+								swarmMu.Unlock()
+								if applied && requestPlaybackWindow(q, startPos) {
+									swarmMu.Lock()
+									startSessionPreparationLocked()
+									swarmMu.Unlock()
+									wakeSessionPreparation()
+								}
+							}(existingGen, chosenQuality, chosenAudio, targetPos)
+						}
+					}
+				}
 				broadcastStartupTelemetry()
 				if existingReady {
 					broadcastWSEvent("manifest", buildCurrentManifest())
@@ -127,23 +209,23 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 			}
 		}
 	}
-	epKey := episodeRetentionKeyFor(input.CatalogIdentity, input.Season, input.Episode)
-	if epKey == "" {
-		if id := strings.TrimSpace(input.EpisodeID); id != "" {
-			epKey = "ep:" + id
-		} else if wid := strings.TrimSpace(input.WorkID); wid != "" {
-			epKey = fmt.Sprintf("work:%s:s%de%d", wid, input.Season, input.Episode)
-		} else if input.MALID > 0 {
-			epKey = fmt.Sprintf("mal:%d:s%de%d", input.MALID, input.Season, input.Episode)
-		} else if t := strings.TrimSpace(input.Title); t != "" {
-			epKey = fmt.Sprintf("title:%s:s%de%d", slugifyFolderSegment(t, 40), input.Season, input.Episode)
-		}
-	}
 	var cachedMagnets []string
+	var cachedExtSubs []ProviderSubtitle
+	hasPreferredMagnets := false
 	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && epKey != "" {
-		if _, entry, ok := globalEpisodeStorage.lookup(epKey); ok && len(entry.Magnets) > 0 {
-			cachedMagnets = entry.Magnets
-			appendLog(fmt.Sprintf("[EpisodeCache] HIT dir=%s magnets=%d subs=%d (skipping provider search)", entry.RelDir, len(entry.Magnets), entry.SubtitleCount))
+		if ordered, cachedHints, extSubs, ok := globalEpisodeStorage.orderedMagnetsForEpisode(epKey); ok && len(ordered) > 0 {
+			cachedMagnets = ordered
+			cachedExtSubs = extSubs
+			registerSourceAudioHints(cachedHints)
+			hasPreferredMagnets = len(globalEpisodeStorage.preferredMagnetsForEpisode(epKey)) > 0
+			_, entry, _ := globalEpisodeStorage.lookup(epKey)
+			relDir := ""
+			subCount := 0
+			if entry != nil {
+				relDir = entry.RelDir
+				subCount = entry.SubtitleCount
+			}
+			appendLog(fmt.Sprintf("[EpisodeCache] HIT dir=%s magnets=%d preferred=%t hints=%d extSubs=%d subs=%d (skipping provider search)", relDir, len(cachedMagnets), hasPreferredMagnets, len(cachedHints), len(cachedExtSubs), subCount))
 		} else {
 			cachedMagnets = globalEpisodeRetention.loadEpisodeMagnets(epKey)
 			if len(cachedMagnets) > 0 {
@@ -155,6 +237,10 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	}
 	var results []ProviderSearchResult
 	var providerSubtitles []ProviderSubtitle
+	if len(cachedExtSubs) > 0 {
+		providerSubtitles = append(providerSubtitles, cachedExtSubs...)
+	}
+	asyncSubtitles := !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1"
 	input = enrichPlaybackTitlesFromMAL(ctx, input)
 	var searchWg sync.WaitGroup
 	if len(cachedMagnets) == 0 {
@@ -164,19 +250,21 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 			results = searchProviderServers(input, ctx)
 		}()
 	}
-	searchWg.Add(1)
-	go func() {
-		defer searchWg.Done()
-		providerSubtitles = searchSubtitleProviders(input, ctx)
-		if len(providerSubtitles) > 0 {
-			globalMeshHub.PublishSubtitleLinks(input.MALID, input.Episode, providerSubtitles)
-		}
-	}()
+	if !asyncSubtitles {
+		searchWg.Add(1)
+		go func() {
+			defer searchWg.Done()
+			providerSubtitles = searchSubtitleProviders(input, ctx)
+			if len(providerSubtitles) > 0 {
+				globalMeshHub.PublishSubtitleLinks(input.MALID, input.Episode, providerSubtitles)
+			}
+		}()
+	}
 	searchWg.Wait()
 	if len(cachedMagnets) == 0 {
-		appendLog(fmt.Sprintf("Playback provider search sources=%d subs=%d status=%v", len(results), len(providerSubtitles), input.ManifestSnapshots.statusByID()))
+		appendLog(fmt.Sprintf("Playback provider search sources=%d subs=%d async_subs=%t status=%v", len(results), len(providerSubtitles), asyncSubtitles, input.ManifestSnapshots.statusByID()))
 	} else {
-		appendLog(fmt.Sprintf("Playback subtitle search (cached magnets) subs=%d", len(providerSubtitles)))
+		appendLog(fmt.Sprintf("Playback subtitle search (cached magnets) subs=%d async_subs=%t", len(providerSubtitles), asyncSubtitles))
 	}
 	if ctx.Err() != nil {
 		return playbackPrepareOutcome{}
@@ -192,14 +280,20 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 		return playbackPrepareOutcome{}
 	}
 	magnets := cachedMagnets
+	usedCachedMagnets := len(cachedMagnets) > 0
 	if len(magnets) == 0 {
-		magnets = pooledMagnets(results)
-		if len(magnets) > 0 && epKey != "" && !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
-			go globalEpisodeRetention.saveEpisodeMagnets(epKey, magnets)
-			go globalEpisodeStorage.recordMagnets(epKey, input.Title, input.CatalogIdentity.WorkID, input.Season, input.Episode, input.CatalogIdentity.EpisodeID, magnets)
+		var audioHints map[string]string
+		magnets, audioHints = pooledPlaybackSources(results)
+		registerSourceAudioHints(audioHints)
+		if persistable := onlyTorrentMagnets(magnets); len(persistable) > 0 && epKey != "" && !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+			go globalEpisodeRetention.saveEpisodeMagnets(epKey, persistable)
+			globalEpisodeStorage.recordMagnets(epKey, input.Title, input.CatalogIdentity.WorkID, input.Season, input.Episode, input.CatalogIdentity.EpisodeID, persistable)
+			if len(audioHints) > 0 {
+				globalEpisodeStorage.recordAudioHints(epKey, audioHints)
+			}
 		}
 	} else if epKey != "" && !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
-		go globalEpisodeStorage.ensureEpisodeDir(epKey, input.Title, input.CatalogIdentity.WorkID, input.Season, input.Episode, input.CatalogIdentity.EpisodeID)
+		globalEpisodeStorage.ensureEpisodeDir(epKey, input.Title, input.CatalogIdentity.WorkID, input.Season, input.Episode, input.CatalogIdentity.EpisodeID)
 	}
 	if len(magnets) == 0 {
 		swarmMu.Lock()
@@ -218,11 +312,12 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	}
 	swarmMu.Lock()
 	sameActiveEpisode := playbackGeneration > 0 &&
-		len(activeLinks) > 0 &&
-		currentCatalogIdentity.WorkID != "" &&
-		currentCatalogIdentity.WorkID == input.CatalogIdentity.WorkID &&
-		requestedEpisode.Episode == input.Episode &&
-		requestedEpisode.Season == input.Season
+		len(activeLinks) > 0 && (
+		(currentCatalogIdentity.WorkID != "" &&
+			currentCatalogIdentity.WorkID == input.CatalogIdentity.WorkID &&
+			requestedEpisode.Episode == input.Episode &&
+			requestedEpisode.Season == input.Season) ||
+		(epKey != "" && currentEpisodeKey != "" && epKey == currentEpisodeKey))
 	if sameActiveEpisode {
 		seenSub := make(map[string]bool, len(externalSubtitles))
 		for _, s := range externalSubtitles {
@@ -274,6 +369,7 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	generation := resetPlaybackLocked()
 	playbackInventoryScanning = true
 	currentCatalogIdentity = input.CatalogIdentity
+	currentEpisodeKey = epKey
 	probeContext := playbackContext
 	if len(providerSubtitles) > 0 {
 		externalSubtitles = providerSubtitles
@@ -309,6 +405,41 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 		defer workers.Done()
 		watchPlaybackAuthorization(probeContext, generation, ticket, 30*time.Second, magnets...)
 	}()
+	if asyncSubtitles {
+		workers.Add(1)
+		go func(req PlaybackPrepareRequest, gen uint64, subCtx context.Context) {
+			defer workers.Done()
+			found := searchSubtitleProviders(req, subCtx)
+			if len(found) == 0 || subCtx.Err() != nil {
+				return
+			}
+			globalMeshHub.PublishSubtitleLinks(req.MALID, req.Episode, found)
+			added := 0
+			swarmMu.Lock()
+			sameGen := gen == playbackGeneration
+			if sameGen {
+				seenSub := make(map[string]bool, len(externalSubtitles))
+				for _, s := range externalSubtitles {
+					seenSub[s.URL] = true
+				}
+				for _, s := range found {
+					if !seenSub[s.URL] {
+						seenSub[s.URL] = true
+						externalSubtitles = append(externalSubtitles, s)
+						added++
+					}
+				}
+			}
+			swarmMu.Unlock()
+			if sameGen && added > 0 {
+				if epKey != "" {
+					go globalEpisodeStorage.recordExternalSubtitles(epKey, found)
+				}
+				appendLog(fmt.Sprintf("Async subtitle providers merged subs=%d", added))
+				broadcastWSEvent("manifest", buildCurrentManifest())
+			}
+		}(input, generation, probeContext)
+	}
 	// Descobre fontes em paralelo e publica o manifesto assim que a primeira fonte responde.
 	go func(sources []string) {
 		defer workers.Done()
@@ -406,18 +537,71 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 				}
 			}
 
-			if os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") != "1" {
+			if os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") != "1" && (autoStart == nil || !autoStart.Enabled) {
 				for index, candidate := range audioCandidates {
 					workers.Add(1)
 					go func(c AudioCandidate, i int) { defer workers.Done(); buildAudioTrack(c, i, generation) }(candidate, index)
 				}
-				if ordered := selectVariantQualities(qualities); len(ordered) > 0 {
-					requestVideoVariant(ordered[0], generation)
+				if startupQuality := selectStartupQuality(qualities); startupQuality != "" {
+					requestVideoVariant(startupQuality, generation)
 				}
 			}
 		}
 
-		discoverPlaybackInventory(probeContext, sources, generation, triggerFirstReady)
+		var discoveryWg sync.WaitGroup
+		discoveryWg.Add(1)
+		go func() {
+			defer discoveryWg.Done()
+			discoverPlaybackInventory(probeContext, sources, generation, triggerFirstReady)
+		}()
+		if usedCachedMagnets && !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && probeContext.Err() == nil {
+			discoveryWg.Add(1)
+			go func() {
+				defer discoveryWg.Done()
+				if hasPreferredMagnets {
+					timer := time.NewTimer(4 * time.Second)
+					select {
+					case <-timer.C:
+					case <-probeContext.Done():
+						timer.Stop()
+						return
+					}
+					swarmMu.RLock()
+					alreadyReady := generation != playbackGeneration || len(currentMixQualities) > 0
+					swarmMu.RUnlock()
+					if alreadyReady {
+						return
+					}
+				}
+				refreshCtx, cancelRefresh := context.WithTimeout(probeContext, 8*time.Second)
+				freshResults := searchProviderServers(input, refreshCtx)
+				cancelRefresh()
+				freshSources, freshHints := pooledPlaybackSources(freshResults)
+				registerSourceAudioHints(freshHints)
+				if len(freshHints) > 0 && epKey != "" {
+					go globalEpisodeStorage.recordAudioHints(epKey, freshHints)
+				}
+				existingSet := make(map[string]bool, len(sources))
+				for _, s := range sources {
+					existingSet[s] = true
+				}
+				newSources := []string{}
+				for _, s := range freshSources {
+					if !existingSet[s] {
+						existingSet[s] = true
+						newSources = append(newSources, s)
+					}
+				}
+				if len(newSources) > 0 && probeContext.Err() == nil {
+					if persistable := onlyTorrentMagnets(append(append([]string(nil), sources...), newSources...)); len(persistable) > 0 && epKey != "" {
+						go globalEpisodeRetention.saveEpisodeMagnets(epKey, persistable)
+						go globalEpisodeStorage.recordMagnets(epKey, input.Title, input.CatalogIdentity.WorkID, input.Season, input.Episode, input.CatalogIdentity.EpisodeID, persistable)
+					}
+					discoverPlaybackInventory(probeContext, newSources, generation, triggerFirstReady)
+				}
+			}()
+		}
+		discoveryWg.Wait()
 		swarmMu.Lock()
 		if generation != playbackGeneration {
 			swarmMu.Unlock()
@@ -436,16 +620,16 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 		swarmMu.Unlock()
 		broadcastStartupTelemetry()
 		broadcastWSEvent("manifest", buildCurrentManifest())
-		// Em modo contínuo a janela inicial já é gerada sob demanda / autoStart.
-		if os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") == "1" {
+		// Em modo contínuo ou windowed autoStart a janela inicial já é gerada sob demanda.
+		if os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") == "1" || (autoStart != nil && autoStart.Enabled) {
 			return
 		}
 		for index, candidate := range audioCandidates {
 			workers.Add(1)
 			go func(c AudioCandidate, i int) { defer workers.Done(); buildAudioTrack(c, i, generation) }(candidate, index)
 		}
-		if ordered := selectVariantQualities(qualities); len(ordered) > 0 {
-			requestVideoVariant(ordered[0], generation)
+		if startupQuality := selectStartupQuality(qualities); startupQuality != "" {
+			requestVideoVariant(startupQuality, generation)
 		}
 	}(append([]string(nil), magnets...))
 
@@ -518,6 +702,9 @@ func (c *wsClient) handleWSPrepare(cmd map[string]interface{}) {
 	if outcome.Ticket != "" {
 		c.setAuthorizedTicket(outcome.Ticket)
 	}
+	if sid, ok := outcome.Body["sessionId"].(string); ok && strings.TrimSpace(sid) != "" {
+		c.setSessionID(sid)
+	}
 	if outcome.Rejection != nil {
 		c.sendEvent("prepare_result", map[string]interface{}{
 			"requestId":  requestID,
@@ -543,9 +730,29 @@ func (c *wsClient) handleWSPrepare(cmd map[string]interface{}) {
 		swarmMu.RLock()
 		hasReady := len(currentMixQualities) > 0
 		inputs := playbackInputs
+		var readyWinPayload map[string]interface{}
+		if currentPlaybackWindow != nil && currentPlaybackWindow.ctx.Err() == nil && currentPlaybackWindow.Status == "ready" &&
+			(currentPlaybackWindow.ContinuousPlaylistURL != "" || currentPlaybackWindow.PlaylistURL != "") {
+			tlStart, minRetained, cEnd, _ := activeContinuousWindowRangeLocked()
+			readyWinPayload = map[string]interface{}{
+				"windowId":              currentPlaybackWindow.ID,
+				"quality":               currentPlaybackWindow.Quality,
+				"start":                 currentPlaybackWindow.Start,
+				"timelineStart":         tlStart,
+				"minRetainedStart":      minRetained,
+				"cachedEnd":             cEnd,
+				"playlistUrl":           currentPlaybackWindow.PlaylistURL,
+				"continuousPlaylistUrl": currentPlaybackWindow.ContinuousPlaylistURL,
+				"status":                "ready",
+				"reusedTimeline":        true,
+			}
+		}
 		swarmMu.RUnlock()
 		if hasReady {
 			c.sendEvent("manifest", buildCurrentManifest())
+		}
+		if readyWinPayload != nil {
+			c.sendEvent("window_ready", readyWinPayload)
 		}
 		if inputs != nil {
 			b := inputs.existingBundle()
@@ -571,25 +778,6 @@ func (c *wsClient) handleWSPrepare(cmd map[string]interface{}) {
 			}
 		}
 		broadcastStartupTelemetry()
-	} else if epKey := episodeRetentionKeyFor(input.CatalogIdentity, input.Season, input.Episode); epKey != "" {
-		savedSubs := globalEpisodeStorage.loadSubtitles(epKey)
-		if len(savedSubs) == 0 {
-			savedSubs = globalEpisodeRetention.loadEpisodeSubtitles(epKey)
-		}
-		if len(savedSubs) > 0 {
-			for _, sub := range savedSubs {
-				c.sendEvent("subtitle_data", wsSubtitlePayload{
-					TrackID:     sub.TrackID,
-					BlockStart:  math.Floor(sub.Start/60) * 60,
-					Offset:      sub.Start,
-					CoverageEnd: sub.End,
-					Partial:     !sub.Complete && (sub.End-sub.Start) < 55,
-					Complete:    sub.Complete,
-					Alignment:   "verified",
-					VTT:         sub.VTT,
-				})
-			}
-		}
 	}
 }
 
@@ -613,6 +801,7 @@ func (c *wsClient) handleWSRenew(cmd map[string]interface{}) {
 		return
 	}
 	c.setAuthorizedTicket(ticket)
+	c.touchSession(ticket)
 	c.sendEvent("renew_result", map[string]interface{}{
 		"requestId":  requestID,
 		"ok":         true,
@@ -655,6 +844,7 @@ func (c *wsClient) handleWSGetSubtitle(cmd map[string]interface{}) {
 		return
 	}
 	c.setAuthorizedTicket(ticket)
+	c.touchSession(ticket)
 	c.setActiveSubtitleTrack(trackID)
 
 	at := math.Max(0, start)
@@ -880,18 +1070,18 @@ func (c *wsClient) tryServeBundledWSSubtitle(ctx context.Context, cache *mediaIn
 					}
 					return true
 				}
-				// Run 8s fast-head first so it never competes with a simultaneous 60s FFmpeg reader on the same torrent file,
+				// Run 16s fast-head first so it never competes with a simultaneous 60s FFmpeg reader on the same torrent file,
 				// then immediately schedule the 60s full block and 60s lookahead in the background.
 				singleTrack := []SubtitleTrack{track.track}
 				src := track.track.Source
-				go func(reqID string, tr SubtitleTrack, blk, atPos float64, align string) {
+				go func(reqID, reqTrackID string, tr SubtitleTrack, blk, atPos float64, align string) {
 					fastSent := false
-					if b.prepareFastHead(b.cache.ctx, src, singleTrack, atPos, 8) {
+					if b.prepareFastHead(b.cache.ctx, src, singleTrack, atPos, 16) {
 						if headPart, ok := b.fastHeadFor(tr.ID, atPos); ok && ctx.Err() == nil {
 							fastSent = true
 							c.sendEvent("subtitle_data", wsSubtitlePayload{
 								RequestID:   reqID,
-								TrackID:     tr.ID,
+								TrackID:     reqTrackID,
 								BlockStart:  blk,
 								Offset:      headPart.Start,
 								CoverageEnd: headPart.End,
@@ -902,7 +1092,7 @@ func (c *wsClient) tryServeBundledWSSubtitle(ctx context.Context, cache *mediaIn
 							})
 						}
 					} else if b.cache.ctx.Err() != nil {
-						c.sendSubtitleError(reqID, tr.ID, blk, http.StatusUnauthorized, "playback_session_closed")
+						c.sendSubtitleError(reqID, reqTrackID, blk, http.StatusUnauthorized, "playback_session_closed")
 						return
 					}
 					job := b.schedule(blk, isPrefetch)
@@ -933,7 +1123,7 @@ func (c *wsClient) tryServeBundledWSSubtitle(ctx context.Context, cache *mediaIn
 								b.recordFastHead(tr.ID, blk, blk+16, partialErr.content)
 								c.sendEvent("subtitle_data", wsSubtitlePayload{
 									RequestID:   reqID,
-									TrackID:     tr.ID,
+									TrackID:     reqTrackID,
 									BlockStart:  blk,
 									Offset:      blk,
 									CoverageEnd: blk + 16,
@@ -947,9 +1137,9 @@ func (c *wsClient) tryServeBundledWSSubtitle(ctx context.Context, cache *mediaIn
 						}
 					}
 					if !fastSent && ctx.Err() == nil {
-						c.sendSubtitleError(reqID, tr.ID, blk, http.StatusGatewayTimeout, "subtitle_timeout")
+						c.sendSubtitleError(reqID, reqTrackID, blk, http.StatusGatewayTimeout, "subtitle_timeout")
 					}
-				}(requestID, track.track, start, at, track.Alignment)
+				}(requestID, trackID, track.track, start, at, track.Alignment)
 			}
 			return true
 		}
@@ -1360,7 +1550,8 @@ func pushBundledSubtitleBlockToSubscribers(b *subtitleBundle, start, end float64
 		if trackID == "" || !hasActivePlaybackGrant(client.getAuthorizedTicket()) {
 			continue
 		}
-		tr, exists := trackMap[trackID]
+		lookupID := unwrapTranslatedTrackID(trackID)
+		tr, exists := trackMap[lookupID]
 		if !exists {
 			continue
 		}
@@ -1431,13 +1622,14 @@ func pushFastHeadSubtitleToSubscribers(b *subtitleBundle, start, end float64, on
 	blockStart := math.Floor(math.Max(0, start)/60) * 60
 	for _, client := range clients {
 		trackID := client.getActiveSubtitleTrack()
-		if trackID == "" || (onlyTrackID != "" && trackID != onlyTrackID) {
+		lookupID := unwrapTranslatedTrackID(trackID)
+		if trackID == "" || (onlyTrackID != "" && lookupID != onlyTrackID) {
 			continue
 		}
 		if !hasActivePlaybackGrant(client.getAuthorizedTicket()) {
 			continue
 		}
-		headPart, ok := b.fastHeadFor(trackID, start)
+		headPart, ok := b.fastHeadFor(lookupID, start)
 		if !ok {
 			continue
 		}
@@ -1460,14 +1652,15 @@ func pushCompleteSubtitleToSubscribers(trackID, vtt, alignment string) {
 	}
 	clients := globalHub.snapshotClients()
 	for _, client := range clients {
-		if client.getActiveSubtitleTrack() != trackID {
+		activeTrack := client.getActiveSubtitleTrack()
+		if unwrapTranslatedTrackID(activeTrack) != trackID {
 			continue
 		}
 		if !hasActivePlaybackGrant(client.getAuthorizedTicket()) {
 			continue
 		}
 		client.sendEvent("subtitle_data", wsSubtitlePayload{
-			TrackID:    trackID,
+			TrackID:    activeTrack,
 			BlockStart: 0,
 			Offset:     0,
 			Partial:    false,

@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -154,6 +156,10 @@ func (server *progressiveInputServer) serveHTTP(w http.ResponseWriter, r *http.R
 	http.ServeContent(w, r, input.name, time.Time{}, &boundedMediaReader{
 		reader: reader, length: input.length, now: time.Now,
 		observeRead: func(offset int64, bytes int, elapsed time.Duration, err error) {
+			canceled := r.Context().Err() != nil
+			if offset == 0 || canceled || elapsed >= 2*time.Second {
+				globalMagnetBenchmarks.RecordRead(input.name, elapsed, canceled || err != nil)
+			}
 			if elapsed < 2*time.Second {
 				return
 			}
@@ -161,7 +167,7 @@ func (server *progressiveInputServer) serveHTTP(w http.ResponseWriter, r *http.R
 			if err != nil {
 				outcome = "read-error"
 			}
-			if r.Context().Err() != nil {
+			if canceled {
 				outcome = "canceled"
 			}
 			// No path, source title, URL, info hash or raw error is recorded.
@@ -220,18 +226,191 @@ func (reader *boundedMediaReader) Seek(offset int64, whence int) (int64, error) 
 	return pos, err
 }
 
+func newDirectMediaHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: providerTransport{transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           providerNetworkDialer{}.DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+		}},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !isDirectHTTPSMediaURL(req.URL.String()) {
+				return fmt.Errorf("disallowed media redirect")
+			}
+			return nil
+		},
+	}
+}
+
+func resolveDirectMediaHTTP(ctx context.Context, client *http.Client, rawURL string) (string, int64, string, error) {
+	if !isDirectHTTPSMediaURL(rawURL) {
+		return "", 0, "", fmt.Errorf("invalid direct media url")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return "", 0, "", err
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		finalURL := resp.Request.URL.String()
+		length := resp.ContentLength
+		resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && length > 0 {
+			name := filepath.Base(resp.Request.URL.Path)
+			if name == "" || name == "." || name == "/" {
+				name = "stream.mp4"
+			}
+			return finalURL, length, name, nil
+		}
+	}
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", 0, "", err
+	}
+	req2.Header.Set("Range", "bytes=0-0")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		return "", 0, "", err
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPartialContent && resp2.StatusCode != http.StatusOK {
+		return "", 0, "", fmt.Errorf("direct media status %d", resp2.StatusCode)
+	}
+	var length int64 = resp2.ContentLength
+	if cr := resp2.Header.Get("Content-Range"); cr != "" {
+		if idx := strings.LastIndex(cr, "/"); idx >= 0 {
+			if parsed, parseErr := strconv.ParseInt(strings.TrimSpace(cr[idx+1:]), 10, 64); parseErr == nil && parsed > 0 {
+				length = parsed
+			}
+		}
+	}
+	if length <= 0 {
+		return "", 0, "", fmt.Errorf("direct media length unknown")
+	}
+	finalURL := resp2.Request.URL.String()
+	name := filepath.Base(resp2.Request.URL.Path)
+	if name == "" || name == "." || name == "/" {
+		name = "stream.mp4"
+	}
+	return finalURL, length, name, nil
+}
+
+type directHTTPRangeReader struct {
+	ctx       context.Context
+	client    *http.Client
+	url       string
+	length    int64
+	pos       int64
+	body      io.ReadCloser
+	bodyAtPos int64
+}
+
+func (r *directHTTPRangeReader) closeBody() {
+	if r.body != nil {
+		_ = r.body.Close()
+		r.body = nil
+	}
+}
+
+func (r *directHTTPRangeReader) Read(p []byte) (int, error) {
+	if r.pos >= r.length {
+		return 0, io.EOF
+	}
+	if r.body == nil || r.bodyAtPos != r.pos {
+		r.closeBody()
+		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", r.pos))
+		resp, err := r.client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		if resp.StatusCode != http.StatusPartialContent && !(r.pos == 0 && resp.StatusCode == http.StatusOK) {
+			resp.Body.Close()
+			return 0, fmt.Errorf("unexpected range status %d", resp.StatusCode)
+		}
+		r.body = resp.Body
+		r.bodyAtPos = r.pos
+	}
+	n, err := r.body.Read(p)
+	r.pos += int64(n)
+	r.bodyAtPos += int64(n)
+	if err != nil && err != io.EOF {
+		r.closeBody()
+	}
+	return n, err
+}
+
+func (r *directHTTPRangeReader) Seek(offset int64, whence int) (int64, error) {
+	var target int64
+	switch whence {
+	case io.SeekStart:
+		target = offset
+	case io.SeekCurrent:
+		target = r.pos + offset
+	case io.SeekEnd:
+		target = r.length + offset
+	default:
+		return r.pos, fmt.Errorf("invalid seek whence")
+	}
+	if target < 0 || target > r.length {
+		return r.pos, fmt.Errorf("seek out of range")
+	}
+	if target != r.pos {
+		r.closeBody()
+		r.pos = target
+	}
+	return r.pos, nil
+}
+
+func (r *directHTTPRangeReader) Close() error {
+	r.closeBody()
+	return nil
+}
+
 func newProgressiveMediaInputCache(ctx context.Context) *mediaInputCache {
 	var once sync.Once
 	var server *progressiveInputServer
 	var serverErr error
+	directClient := newDirectMediaHTTPClient()
 	load := func(waiter context.Context, source string, _ int) (string, error) {
+		resolved := resolveMediaSource(source)
+		if resolved.DirectURL != "" {
+			finalURL, length, name, err := resolveDirectMediaHTTP(waiter, directClient, resolved.DirectURL)
+			if err != nil {
+				return "", err
+			}
+			once.Do(func() { server, serverErr = newProgressiveInputServer(ctx) })
+			if serverErr != nil {
+				return "", serverErr
+			}
+			return server.register(source, seekableMediaInput{
+				name:   name,
+				length: length,
+				open: func(request context.Context) (io.ReadSeekCloser, error) {
+					return &directHTTPRangeReader{
+						ctx:    request,
+						client: directClient,
+						url:    finalURL,
+						length: length,
+					}, nil
+				},
+			})
+		}
 		swarmMu.RLock()
 		client := torrentClient
 		swarmMu.RUnlock()
 		if client == nil {
 			return "", fmt.Errorf("torrent client unavailable")
 		}
-		tor, err := addPlaybackTorrent(waiter, client, resolveMediaSource(source).Magnet)
+		tor, err := addPlaybackTorrent(waiter, client, resolved.Magnet)
 		if err != nil {
 			return "", err
 		}
@@ -247,15 +426,24 @@ func newProgressiveMediaInputCache(ctx context.Context) *mediaInputCache {
 			return "", fmt.Errorf("selected video unavailable: %v", err)
 		}
 		registerSequentialFile(source, video)
-		swarmMu.RLock()
-		epKey := currentCatalogIdentity.EpisodeID
-		if epKey == "" && currentSkipMALID > 0 && currentSkipEpisode > 0 {
-			epKey = fmt.Sprintf("mal:%d:ep:%d", currentSkipMALID, currentSkipEpisode)
+		epKey := currentEpisodeRetentionKey()
+		if epKey == "" {
+			swarmMu.RLock()
+			if currentSkipMALID > 0 && currentSkipEpisode > 0 {
+				season := requestedEpisode.Season
+				if season <= 0 {
+					season = 1
+				}
+				epKey = fmt.Sprintf("mal:%d:s%de%d", currentSkipMALID, season, currentSkipEpisode)
+			}
+			swarmMu.RUnlock()
 		}
-		swarmMu.RUnlock()
 		if epKey != "" {
 			if dropHashes := globalEpisodeRetention.recordAccess(epKey, tor.InfoHash().HexString()); len(dropHashes) > 0 {
 				go dropRetainedHashes(dropHashes)
+			}
+			if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+				go globalEpisodeStorage.recordPreferredMagnet(epKey, resolved.Magnet, video.DisplayPath())
 			}
 		}
 		once.Do(func() { server, serverErr = newProgressiveInputServer(ctx) })

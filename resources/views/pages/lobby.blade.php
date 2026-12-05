@@ -3474,7 +3474,8 @@
             } catch (err) {}
 
             const normalizedEpKey = `${workId}:ep:${cleanEpNum}`;
-            const localSavedSec = parseInt(localStorage.getItem(`anirium_resume_${normalizedEpKey}`) || (epId ? localStorage.getItem(`anirium_resume_${epId}`) : '0') || '0', 10);
+            const rawLocalSaved = localStorage.getItem(`anirium_resume_${normalizedEpKey}`) ?? (epId ? localStorage.getItem(`anirium_resume_${epId}`) : null);
+            const localSavedSec = parseInt(rawLocalSaved || '0', 10) || 0;
             const savedPref = window.userPreferences ? (
                 window.userPreferences[resolvedEpId] ||
                 window.userPreferences[normalizedEpKey] ||
@@ -3482,7 +3483,8 @@
                 (epId ? window.userPreferences[epId] : null)
             ) : null;
             const prefSec = savedPref && Number(savedPref.progress_seconds) > 0 ? Number(savedPref.progress_seconds) : 0;
-            const resumeSeconds = Math.max(localSavedSec, prefSec);
+            const isCompletedAtEnd = Boolean(savedPref && savedPref.status === 'completed' && ((rawLocalSaved === '0') || prefSec >= 1260));
+            const resumeSeconds = isCompletedAtEnd ? 0 : Math.max(localSavedSec, prefSec);
 
             const embedQuery = new URLSearchParams({
                 token: sessionToken,
@@ -3614,7 +3616,8 @@
             // Recupera o progresso salvo para retomada exata (Resume at Exact Instant)
             // Checa por resolvedEpId (UUID ou workId:ep:N) e por chave normalizada workId:ep:N
             const normalizedEpKey = `${workId}:ep:${cleanEpNum}`;
-            const localSavedSec = parseInt(localStorage.getItem(`anirium_resume_${normalizedEpKey}`) || (epId ? localStorage.getItem(`anirium_resume_${epId}`) : '0') || '0', 10);
+            const rawLocalSaved = localStorage.getItem(`anirium_resume_${normalizedEpKey}`) ?? (epId ? localStorage.getItem(`anirium_resume_${epId}`) : null);
+            const localSavedSec = parseInt(rawLocalSaved || '0', 10) || 0;
             const savedPref = window.userPreferences ? (
                 window.userPreferences[resolvedEpId] ||
                 window.userPreferences[normalizedEpKey] ||
@@ -3622,7 +3625,8 @@
                 (epId ? window.userPreferences[epId] : null)
             ) : null;
             const prefSec = savedPref && Number(savedPref.progress_seconds) > 0 ? Number(savedPref.progress_seconds) : 0;
-            const resumeSeconds = Math.max(localSavedSec, prefSec);
+            const isCompletedAtEnd = Boolean(savedPref && savedPref.status === 'completed' && ((rawLocalSaved === '0') || prefSec >= 1260));
+            const resumeSeconds = isCompletedAtEnd ? 0 : Math.max(localSavedSec, prefSec);
 
             // Prioriza servir o módulo Player Pro com a mesma origem canônica (https://anirium.com.br/addons/player-pro/)
             // para garantir conformidade imediata com o Go anirium-service (CORS/Private Network/trustedPlayerOrigin)
@@ -3739,11 +3743,12 @@
                 const resolvedStatus = isEpCompleted ? 'completed' : 'watching';
 
                 if (targetSec >= 0) {
+                    const persistedResumeSec = (durSec > 60 && targetSec >= durSec - 15) ? 0 : targetSec;
                     if (workId && epNum) {
-                        localStorage.setItem(`anirium_resume_${workId}:ep:${epNum}`, String(targetSec));
+                        localStorage.setItem(`anirium_resume_${workId}:ep:${epNum}`, String(persistedResumeSec));
                     }
                     if (epId) {
-                        localStorage.setItem(`anirium_resume_${epId}`, String(targetSec));
+                        localStorage.setItem(`anirium_resume_${epId}`, String(persistedResumeSec));
                     }
                 }
 

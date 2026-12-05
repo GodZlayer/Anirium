@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -52,7 +53,97 @@ func activeSubtitleTrackSource(fallbackSource string) string {
 	return fallbackSource
 }
 
+func (b *subtitleBundle) hydratePersistedTrackLocked(state *bundledSubtitle, saved []persistedSubtitleBlock, externalURL string) bool {
+	if state == nil || len(saved) == 0 {
+		return false
+	}
+	trackHash := ""
+	if state.track.Source != "" {
+		trackHash = sourceStorageKey(state.track.Source)
+	}
+	hydratedAny := false
+	for _, blk := range saved {
+		if strings.TrimSpace(blk.VTT) == "" {
+			continue
+		}
+		matched := false
+		if state.Embedded && state.track.StreamIndex >= 0 {
+			if blk.Kind == "embedded" && blk.HasStreamIndex && blk.StreamIndex == state.track.StreamIndex &&
+				(trackHash == "" || blk.SourceHash == "" || strings.EqualFold(blk.SourceHash, trackHash)) {
+				matched = true
+			}
+		} else if state.track.FilePath != "" {
+			if blk.Kind == "sidecar" && blk.FilePath == state.track.FilePath &&
+				(trackHash == "" || blk.SourceHash == "" || strings.EqualFold(blk.SourceHash, trackHash)) {
+				matched = true
+			}
+		} else if externalURL != "" {
+			if blk.Kind == "external" && blk.ExternalURL == externalURL {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+		start := blk.Start
+		end := blk.End
+		if blk.Complete {
+			start = 0
+			if end <= 0 {
+				end = 86400
+			}
+		} else if end <= start {
+			end = start + 60
+		}
+		cues, err := parseBundleCues(blk.VTT, start)
+		if err != nil {
+			continue
+		}
+		b.revision++
+		part := subtitlePart{Start: start, End: end, Cues: cues, Failed: false, Revision: b.revision}
+		replaced := false
+		for i, existing := range state.Parts {
+			if math.Abs(existing.Start-start) < 0.05 {
+				if existing.Failed || len(cues) >= len(existing.Cues) {
+					state.Parts[i] = part
+				}
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			state.Parts = append(state.Parts, part)
+		}
+		state.Status = "ready"
+		state.revision = b.revision
+		if blk.Complete {
+			state.Complete = true
+			b.cache.rememberCompleteSubtitle(state.ID)
+		} else if state.Embedded && state.track.StreamIndex >= 0 && state.track.Source != "" {
+			b.cache.rememberSubtitleWindow(subtitleWindowKey{state.track.Source, state.track.StreamIndex, start}, blk.VTT)
+		}
+		hydratedAny = true
+	}
+	if hydratedAny && !state.Complete && b.duration > 0 {
+		intervals := make([]preparedPlaybackInterval, 0, len(state.Parts))
+		for _, part := range state.Parts {
+			if !part.Failed {
+				intervals = append(intervals, preparedPlaybackInterval{part.Start, part.End})
+			}
+		}
+		sort.Slice(intervals, func(i, j int) bool { return intervals[i].Start < intervals[j].Start })
+		state.Complete = preparedPlaybackAhead(intervals, 0) >= b.duration
+	}
+	return hydratedAny
+}
+
 func (b *subtitleBundle) configure(source string, tracks []SubtitleTrack, duration float64) {
+	var savedSubs []persistedSubtitleBlock
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		if epKey := currentEpisodeRetentionKey(); epKey != "" {
+			savedSubs = globalEpisodeStorage.loadSubtitles(epKey)
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.source == source {
@@ -65,7 +156,9 @@ func (b *subtitleBundle) configure(source string, tracks []SubtitleTrack, durati
 			}
 			if b.tracks[track.ID] == nil {
 				b.revision++
-				b.tracks[track.ID] = &bundledSubtitle{ID: track.ID, Language: track.Language, Title: track.Title, Status: "preparing", Alignment: "verified", Embedded: true, Parts: []subtitlePart{}, track: track, revision: b.revision}
+				st := &bundledSubtitle{ID: track.ID, Language: track.Language, Title: track.Title, Status: "preparing", Alignment: "verified", Embedded: true, Parts: []subtitlePart{}, track: track, revision: b.revision}
+				b.tracks[track.ID] = st
+				b.hydratePersistedTrackLocked(st, savedSubs, "")
 			}
 		}
 		return
@@ -88,7 +181,9 @@ func (b *subtitleBundle) configure(source string, tracks []SubtitleTrack, durati
 		if track.Source != source || track.StreamIndex < 0 {
 			continue
 		}
-		b.tracks[track.ID] = &bundledSubtitle{ID: track.ID, Language: track.Language, Title: track.Title, Status: "preparing", Alignment: "verified", Embedded: true, Parts: []subtitlePart{}, track: track, revision: b.revision}
+		st := &bundledSubtitle{ID: track.ID, Language: track.Language, Title: track.Title, Status: "preparing", Alignment: "verified", Embedded: true, Parts: []subtitlePart{}, track: track, revision: b.revision}
+		b.tracks[track.ID] = st
+		b.hydratePersistedTrackLocked(st, savedSubs, "")
 	}
 }
 
@@ -136,6 +231,37 @@ func (b *subtitleBundle) schedule(start float64, speculative bool) *subtitleBatc
 			return prioritySubtitleRank(tracks[i]) < prioritySubtitleRank(tracks[j])
 		})
 		tracks = tracks[:4]
+	}
+	if len(tracks) == 0 {
+		return nil
+	}
+	blockEnd := start + 60
+	if b.duration > 0 {
+		blockEnd = math.Min(blockEnd, b.duration)
+	}
+	allCovered := true
+	for _, tr := range tracks {
+		st := b.tracks[tr.ID]
+		if st == nil {
+			allCovered = false
+			break
+		}
+		covered := st.Complete
+		if !covered {
+			for _, part := range st.Parts {
+				if !part.Failed && part.Start <= start+0.05 && part.End >= blockEnd-0.05 {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			allCovered = false
+			break
+		}
+	}
+	if allCovered {
+		return nil
 	}
 	job := &subtitleBatchJob{done: make(chan struct{}), start: start, source: b.source, epoch: b.epoch, tracks: tracks, speculative: speculative}
 	b.jobs[start] = job
@@ -253,18 +379,30 @@ func (b *subtitleBundle) run(job *subtitleBatchJob) {
 			readyCount++
 			b.bytes += len(content)
 			b.cache.rememberSubtitleWindow(subtitleWindowKey{job.source, track.StreamIndex, job.start}, content)
-			if epKey := currentEpisodeRetentionKey(); epKey != "" && len(cues) > 0 {
-				blk := persistedSubtitleBlock{
-					TrackID:  track.ID,
-					Language: track.Language,
-					Title:    track.Title,
-					Start:    job.start,
-					End:      end,
-					Complete: state.Complete,
-					VTT:      bundleVTT(cues, job.start),
+			if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+				if epKey := currentEpisodeRetentionKey(); epKey != "" {
+					vttOut := bundleVTT(cues, job.start)
+					if strings.TrimSpace(vttOut) == "" {
+						vttOut = "WEBVTT\n\n"
+					}
+					resolvedSrc := resolveMediaSource(job.source)
+					blk := persistedSubtitleBlock{
+						TrackID:        track.ID,
+						Language:       track.Language,
+						Title:          track.Title,
+						Kind:           "embedded",
+						SourceHash:     sourceStorageKey(job.source),
+						StreamIndex:    track.StreamIndex,
+						HasStreamIndex: true,
+						FilePath:       resolvedSrc.FilePath,
+						Start:          job.start,
+						End:            end,
+						Complete:       state.Complete,
+						VTT:            vttOut,
+					}
+					go globalEpisodeRetention.saveEpisodeSubtitle(epKey, blk)
+					go globalEpisodeStorage.saveSubtitle(epKey, blk)
 				}
-				go globalEpisodeRetention.saveEpisodeSubtitle(epKey, blk)
-				go globalEpisodeStorage.saveSubtitle(epKey, blk)
 			}
 		}
 	}
@@ -521,7 +659,34 @@ func (b *subtitleBundle) recordBundledTrackWindow(track SubtitleTrack, start, en
 	sort.Slice(intervals, func(i, j int) bool { return intervals[i].Start < intervals[j].Start })
 	state.Complete = b.duration > 0 && preparedPlaybackAhead(intervals, 0) >= b.duration
 	b.cache.rememberSubtitleWindow(subtitleWindowKey{track.Source, track.StreamIndex, start}, vtt)
+	stateLang, stateTitle, stateComplete := state.Language, state.Title, state.Complete
 	b.mu.Unlock()
+
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		if epKey := currentEpisodeRetentionKey(); epKey != "" {
+			vttOut := bundleVTT(bounded, start)
+			if strings.TrimSpace(vttOut) == "" {
+				vttOut = "WEBVTT\n\n"
+			}
+			resolvedSrc := resolveMediaSource(track.Source)
+			blk := persistedSubtitleBlock{
+				TrackID:        track.ID,
+				Language:       stateLang,
+				Title:          stateTitle,
+				Kind:           "embedded",
+				SourceHash:     sourceStorageKey(track.Source),
+				StreamIndex:    track.StreamIndex,
+				HasStreamIndex: true,
+				FilePath:       resolvedSrc.FilePath,
+				Start:          start,
+				End:            end,
+				Complete:       stateComplete,
+				VTT:            vttOut,
+			}
+			go globalEpisodeRetention.saveEpisodeSubtitle(epKey, blk)
+			go globalEpisodeStorage.saveSubtitle(epKey, blk)
+		}
+	}
 
 	broadcastWSEvent("subtitle_ready", map[string]interface{}{
 		"trackId": track.ID,

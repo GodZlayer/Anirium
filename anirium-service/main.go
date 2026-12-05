@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,8 +37,28 @@ var iconData []byte
 
 var shutdownTorrentClient func()
 
+var (
+	torrentReadyMu sync.Mutex
+	torrentReadyCh chan struct{}
+)
+
+func waitTorrentClientReady(ctx context.Context) bool {
+	torrentReadyMu.Lock()
+	ch := torrentReadyCh
+	torrentReadyMu.Unlock()
+	if ch == nil {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // Injected by the release builder; installer and service share one version.
-var serviceVersion = "2.4.3"
+var serviceVersion = "2.4.4"
 
 //go:embed assets/Anirium-FullVersionLogo.png
 var logoData []byte
@@ -262,16 +284,18 @@ type ProviderManifest struct {
 }
 
 type ProviderSearchResult struct {
-	ID         string `json:"id"`
-	Provider   string `json:"provider"`
-	Title      string `json:"title"`
-	Magnet     string `json:"magnet"`
-	InfoHash   string `json:"infoHash"`
-	Seeders    int    `json:"seeders"`
-	Leechers   int    `json:"leechers"`
-	Size       string `json:"size"`
-	Resolution string `json:"resolution"`
-	Codec      string `json:"codec"`
+	ID              string `json:"id"`
+	Provider        string `json:"provider"`
+	Title           string `json:"title"`
+	Magnet          string `json:"magnet"`
+	InfoHash        string `json:"infoHash"`
+	Seeders         int    `json:"seeders"`
+	Leechers        int    `json:"leechers"`
+	Size            string `json:"size"`
+	Resolution      string `json:"resolution"`
+	Codec           string `json:"codec"`
+	NeedsTitleMatch bool   `json:"-"`
+	AudioLangHint   string `json:"-"`
 }
 
 type PlaybackPrepareRequest struct {
@@ -314,8 +338,9 @@ var (
 	currentMixSubs           []string         = []string{}
 	activeLinks              []string                                           // Magnet/stream URLs ativos no mix
 	activeSessions                            = make(map[string]*StreamSession) // Sessões ativas por IP / stream
-	connectedPeers           int              = 0
-	uploadRateStr            string           = "0.0 KB/s"
+	connectedPeers            int              = 0
+	cachedActiveTorrentSwarms int              = 0
+	uploadRateStr             string           = "0.0 KB/s"
 	torrentUploadRateLimiter                  = rate.NewLimiter(rate.Limit(uploadBytesPerPlayerPerSec), uploadBurstPerPlayerBytes)
 	downloadRateStr          string           = "0.0 KB/s"
 	totalDownloadedStr       string           = "0.0 MB"
@@ -421,6 +446,7 @@ var (
 	procGetLastError             = modkernel32.NewProc("GetLastError")
 	procFindWindowW              = moduser32.NewProc("FindWindowW")
 	procSendMessageW             = moduser32.NewProc("SendMessageW")
+	procPostMessageW             = moduser32.NewProc("PostMessageW")
 	procCreateIconFromResourceEx = moduser32.NewProc("CreateIconFromResourceEx")
 	procInvalidateRect           = moduser32.NewProc("InvalidateRect")
 	procGetConsoleWindow         = modkernel32.NewProc("GetConsoleWindow")
@@ -484,6 +510,7 @@ const (
 	// Shell Tray Constants
 	WM_USER          = 0x0400
 	WM_TRAYICON      = WM_USER + 100
+	WM_SHOW_WINDOW   = WM_USER + 101
 	NIM_ADD          = 0x00000000
 	NIM_MODIFY       = 0x00000001
 	NIM_DELETE       = 0x00000002
@@ -744,6 +771,9 @@ func wndProc(hwnd uintptr, msg uintptr, wParam uintptr, lParam uintptr) uintptr 
 		return 0
 	}
 	switch msg {
+	case WM_SHOW_WINDOW:
+		showNativeWindow()
+		return 0
 	case WM_TRAYICON:
 		switch lParam {
 		case WM_LBUTTONUP, WM_LBUTTONDBLCLK:
@@ -776,8 +806,11 @@ func wndProc(hwnd uintptr, msg uintptr, wParam uintptr, lParam uintptr) uintptr 
 					showNativeWindow()
 				} else if cmd == IDM_EXIT {
 					removeTrayIcon(hwnd)
-					if shutdownTorrentClient != nil {
-						shutdownTorrentClient()
+					swarmMu.RLock()
+					shutdownFn := shutdownTorrentClient
+					swarmMu.RUnlock()
+					if shutdownFn != nil {
+						shutdownFn()
 					}
 					os.Exit(0)
 				}
@@ -1243,15 +1276,29 @@ func initNativeWindow(port int) {
 	procSetForeground.Call(uintptr(globalHwnd))
 	appendLog("Window shown and brought to foreground")
 
-	// Loop de atualização periódica do repaint da janela nativa (apenas quando visível)
+	// Loop de atualização periódica do repaint da janela nativa (apenas quando visível e houve mudança)
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		lastDigest := ""
+		var lastPaint time.Time
 		for range ticker.C {
-			if globalHwnd != 0 {
-				vis, _, _ := procIsWindowVisible.Call(uintptr(globalHwnd))
-				if vis != 0 {
-					procInvalidateRect.Call(uintptr(globalHwnd), 0, 0)
-				}
+			if globalHwnd == 0 {
+				continue
+			}
+			vis, _, _ := procIsWindowVisible.Call(uintptr(globalHwnd))
+			if vis == 0 {
+				continue
+			}
+			swarmMu.RLock()
+			digest := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%d",
+				connectedPeers, uploadRateStr, downloadRateStr, totalDownloadedStr, totalUploadedStr,
+				currentActiveTitle, len(activeLinks), len(activeSessions))
+			swarmMu.RUnlock()
+			if digest != lastDigest || time.Since(lastPaint) >= 5*time.Second {
+				lastDigest = digest
+				lastPaint = time.Now()
+				procInvalidateRect.Call(uintptr(globalHwnd), 0, 0)
 			}
 		}
 	}()
@@ -1365,6 +1412,7 @@ func initTorrentClientWithOptions(options serviceStartupOptions) (*torrent.Clien
 		}
 		return nil, err
 	}
+	swarmMu.Lock()
 	shutdownTorrentClient = func() {
 		preparePlaybackMu.Lock()
 		defer preparePlaybackMu.Unlock()
@@ -1377,6 +1425,7 @@ func initTorrentClientWithOptions(options serviceStartupOptions) (*torrent.Clien
 			}
 		}
 	}
+	swarmMu.Unlock()
 	return cl, nil
 }
 
@@ -1671,50 +1720,81 @@ func probeMixFileContext(discovery context.Context, magnet string, generation ..
 		return
 	}
 	swarmMu.RUnlock()
-	if cl == nil {
-		return
-	}
-	t, err := addPlaybackTorrent(parent, cl, resolveMediaSource(magnet).Magnet)
-	if err != nil {
-		return
-	}
-	select {
-	case <-t.GotInfo():
-	case <-parent.Done():
-		return
-	case <-time.After(25 * time.Second):
-		if t.Info() == nil {
+
+	resolvedSource := resolveMediaSource(magnet)
+	var parsed ffprobeOutput
+	if resolvedSource.DirectURL != "" {
+		sum := sha256.Sum256([]byte(resolvedSource.DirectURL))
+		cacheKey := hex.EncodeToString(sum[:])
+		var cacheHit bool
+		parsed, cacheHit = readProbeCache(cacheKey, "direct")
+		if !cacheHit {
+			probeCtx, cancelProbe := context.WithTimeout(parent, 12*time.Second)
+			var probeErr error
+			parsed, probeErr = probeCachedInput(probeCtx, probeCache, magnet)
+			cancelProbe()
+			if probeErr != nil {
+				return
+			}
+			writeProbeCache(cacheKey, "direct", parsed)
+		}
+	} else {
+		if cl == nil {
 			return
 		}
-	}
-	video, selectErr := selectSourceVideo(parent, t.Files(), magnet)
-	if selectErr != nil || video == nil {
-		return
-	}
-	paths := []string{}
-	for _, file := range t.Files() {
-		paths = append(paths, file.DisplayPath())
-	}
-	wanted, _ := parent.Value(episodeContextKey{}).(episodeContext)
-	sidecars := selectEpisodeSidecars(paths, video.DisplayPath(), wanted)
-	swarmMu.Lock()
-	if len(generation) == 0 || generation[0] == playbackGeneration {
-		probedSidecars[magnet] = sidecars
-	}
-	swarmMu.Unlock()
-	// A seekable local range input lets ffprobe inspect headers/tail metadata
-	// without prioritizing the complete video or first trying a non-seekable pipe.
-	infoHashHex := t.InfoHash().HexString()
-	parsed, cacheHit := readProbeCache(infoHashHex, video.DisplayPath())
-	if !cacheHit {
-		probeCtx, cancelProbe := context.WithTimeout(parent, 8*time.Second)
-		var probeErr error
-		parsed, probeErr = probeCachedInput(probeCtx, probeCache, magnet)
-		cancelProbe()
-		if probeErr != nil {
+		t, err := addPlaybackTorrent(parent, cl, resolvedSource.Magnet)
+		if err != nil {
 			return
 		}
-		writeProbeCache(infoHashHex, video.DisplayPath(), parsed)
+		select {
+		case <-t.GotInfo():
+		case <-parent.Done():
+			return
+		case <-time.After(25 * time.Second):
+			if t.Info() == nil {
+				return
+			}
+		}
+		video, selectErr := selectSourceVideo(parent, t.Files(), magnet)
+		if selectErr != nil || video == nil {
+			return
+		}
+		paths := []string{}
+		for _, file := range t.Files() {
+			paths = append(paths, file.DisplayPath())
+		}
+		wanted, _ := parent.Value(episodeContextKey{}).(episodeContext)
+		sidecars := selectEpisodeSidecars(paths, video.DisplayPath(), wanted)
+		swarmMu.Lock()
+		if len(generation) == 0 || generation[0] == playbackGeneration {
+			probedSidecars[magnet] = sidecars
+		}
+		swarmMu.Unlock()
+		// A seekable local range input lets ffprobe inspect headers/tail metadata
+		// without prioritizing the complete video or first trying a non-seekable pipe.
+		infoHashHex := t.InfoHash().HexString()
+		var cacheHit bool
+		parsed, cacheHit = readProbeCache(infoHashHex, video.DisplayPath())
+		if !cacheHit {
+			probeCtx, cancelProbe := context.WithTimeout(parent, 8*time.Second)
+			var probeErr error
+			parsed, probeErr = probeCachedInput(probeCtx, probeCache, magnet)
+			cancelProbe()
+			if probeErr != nil {
+				return
+			}
+			writeProbeCache(infoHashHex, video.DisplayPath(), parsed)
+		}
+	}
+	if resolvedSource.AudioHint != "" {
+		for i := range parsed.Streams {
+			if parsed.Streams[i].CodecType == "audio" {
+				lang := strings.ToLower(strings.TrimSpace(parsed.Streams[i].Tags.Language))
+				if lang == "" || lang == "und" {
+					parsed.Streams[i].Tags.Language = resolvedSource.AudioHint
+				}
+			}
+		}
 	}
 	qualities := map[string]bool{}
 	audios := map[string]bool{}
@@ -1921,8 +2001,18 @@ func transcodeVideoWithOwnedSlot(parent context.Context, input, dir, quality str
 	segmentPattern := filepath.Join(dir, "segment-%06d.ts")
 	ctx, cancel := context.WithTimeout(parent, 20*time.Minute)
 	defer cancel()
-	args := []string{"-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:V:0", "-an", "-vf", "fps=24,scale=-2:" + qualityHeight(quality), "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-g", "96", "-keyint_min", "96", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*4)", "-f", "hls", "-hls_time", "4", "-hls_flags", "independent_segments+temp_file", "-hls_playlist_type", "event", "-hls_list_size", "0", "-hls_segment_filename", segmentPattern, playlist}
-	if err := mediaCommandContext(ctx, mediaTool("ffmpeg"), boundedTranscodeArgs(args, "2")...).Run(); err != nil {
+	preset := "superfast"
+	threads := "4"
+	if os.Getenv("ANIRIUM_E2E_CHILD") == "1" {
+		preset = "veryfast"
+		threads = "2"
+	}
+	args := []string{"-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:V:0", "-an", "-vf", "fps=24,scale=-2:" + qualityHeight(quality), "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", preset}
+	if os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		args = append(args, "-tune", "zerolatency")
+	}
+	args = append(args, "-g", "96", "-keyint_min", "96", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*4)", "-f", "hls", "-hls_time", "4", "-hls_flags", "independent_segments+temp_file", "-hls_playlist_type", "event", "-hls_list_size", "0", "-hls_segment_filename", segmentPattern, playlist)
+	if err := mediaCommandContext(ctx, mediaTool("ffmpeg"), boundedTranscodeArgs(args, threads)...).Run(); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(playlist)
@@ -2043,27 +2133,45 @@ func startStatsTracker() {
 			elapsed = 1
 		}
 
-		swarmMu.Lock()
-		if torrentClient != nil {
-			var currentWritten int64 = 0
-			peersTotal := 0
+		// Snapshot inputs under brief RLock so torrentClient's internal mutex
+		// is never acquired while holding swarmMu.
+		swarmMu.RLock()
+		cl := torrentClient
+		linksSnapshot := append([]string(nil), activeLinks...)
+		magnetsSnapshot := append([]string(nil), playbackMagnets...)
+		swarmMu.RUnlock()
 
-			// Count connected peers only in the current playback's unique swarms.
-			activeHashes := activeTorrentHashes(activeLinks)
-			activeSwarmReads := map[string]int64{}
-			for _, tor := range torrentClient.Torrents() {
-				if !activeHashes[tor.InfoHash().HexString()] {
+		var (
+			currentWritten          int64
+			currentRead             int64
+			peersTotal              int
+			matchedPlaybackTorrents int
+			activeSwarmReads        map[string]int64
+		)
+		if cl != nil {
+			activeHashes := activeTorrentHashes(linksSnapshot)
+			wantedPlaybackHashes := activeTorrentHashes(magnetsSnapshot)
+			activeSwarmReads = make(map[string]int64, len(activeHashes))
+			for _, tor := range cl.Torrents() {
+				hexHash := tor.InfoHash().HexString()
+				if wantedPlaybackHashes[hexHash] {
+					matchedPlaybackTorrents++
+				}
+				if !activeHashes[hexHash] {
 					continue
 				}
 				st := tor.Stats()
 				peersTotal += st.ActivePeers
-				activeSwarmReads[tor.InfoHash().HexString()] = st.BytesReadData.Int64()
+				activeSwarmReads[hexHash] = st.BytesReadData.Int64()
 			}
-			observedTransferCapacity.observeSwarms(activeSwarmReads, elapsed)
-
-			cStats := torrentClient.ConnStats()
+			cStats := cl.ConnStats()
 			currentWritten = cStats.BytesWrittenData.Int64()
-			currentRead := cStats.BytesReadData.Int64()
+			currentRead = cStats.BytesReadData.Int64()
+		}
+
+		swarmMu.Lock()
+		if cl != nil {
+			observedTransferCapacity.observeSwarms(activeSwarmReads, elapsed)
 
 			// Remove sessões inativas de streaming (>60s sem requests)
 			for k, s := range activeSessions {
@@ -2114,6 +2222,7 @@ func startStatsTracker() {
 			}
 
 			connectedPeers = peersTotal
+			cachedActiveTorrentSwarms = matchedPlaybackTorrents
 		}
 		lastStatsCheck = now
 		swarmMu.Unlock()
@@ -2145,10 +2254,12 @@ func restrictLegacyPlayback(next http.Handler) http.Handler {
 			}
 		}
 		if strings.HasPrefix(r.URL.Path, "/hls/") || r.URL.Path == "/subtitles" || r.URL.Path == "/playback/subtitles" || r.URL.Path == "/playback/variant" || r.URL.Path == "/playback/window" || r.URL.Path == "/playback/buffer" || r.URL.Path == "/playback/session" {
-			if rejection := validatePlaybackGrantRejection(r.URL.Query().Get("playbackTicket")); rejection != nil {
+			ticket := r.URL.Query().Get("playbackTicket")
+			if rejection := validatePlaybackGrantRejection(ticket); rejection != nil {
 				writeServiceAuthRejection(w, rejection)
 				return
 			}
+			globalSessionManager.TouchByTicket(ticket)
 		}
 		next.ServeHTTP(w, r)
 
@@ -2206,8 +2317,11 @@ func newServiceHTTPHandler(port int) http.Handler {
 			})
 		}
 		added := 0
-		if torrentClient != nil && len(peerInfos) > 0 {
-			for _, t := range torrentClient.Torrents() {
+		swarmMu.RLock()
+		cl := torrentClient
+		swarmMu.RUnlock()
+		if cl != nil && len(peerInfos) > 0 {
+			for _, t := range cl.Torrents() {
 				t.AddPeers(peerInfos)
 				added += len(peerInfos)
 			}
@@ -2236,6 +2350,27 @@ func newServiceHTTPHandler(port int) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"authorized"}`)
+	})
+
+	mux.HandleFunc("/ui/show", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.RemoteAddr != "" {
+			if remoteHost, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
+				if ip := net.ParseIP(remoteHost); ip == nil || !ip.IsLoopback() {
+					http.Error(w, "Loopback only", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		if globalHwnd != 0 {
+			procPostMessageW.Call(uintptr(globalHwnd), WM_SHOW_WINDOW, 0, 0)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -2450,12 +2585,14 @@ func newServiceHTTPHandler(port int) http.Handler {
 			}
 		}
 		skipTimes := resolveCurrentSkipTimesLocked(currentSkipMALID, currentSkipEpisode)
+		inventoryScanning := playbackInventoryScanning
 		swarmMu.RUnlock()
 		manifestStatus, bufferPercent := manifestAvailability(variants, discoveryComplete)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(MixManifest{
 			CatalogIdentity:       &catalogIdentity,
 			SkipTimes:             skipTimes,
+			InventoryScanning:     inventoryScanning,
 			SubtitleBundleVersion: 1,
 			WindowOnDemand:        true,
 			ContinuousBuffer:      discoveryComplete && os.Getenv("ANIRIUM_CONTINUOUS_BUFFER") == "1",
@@ -2593,7 +2730,44 @@ func newServiceHTTPHandler(port int) http.Handler {
 	})
 
 	// Endpoint nativo para entrega direta das legendas (.srt / .ass / .vtt) extraídas do torrent
+	var serveRawSubtitleHTTP func(w http.ResponseWriter, r *http.Request)
 	mux.HandleFunc("/subtitles", func(w http.ResponseWriter, r *http.Request) {
+		enableCORS(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rawTrackID := r.URL.Query().Get("trackId")
+		if targetLang, baseTrackID, isTranslated := parseTranslatedTrackID(rawTrackID); isTranslated {
+			cloned := r.Clone(r.Context())
+			q := cloned.URL.Query()
+			q.Set("trackId", baseTrackID)
+			cloned.URL.RawQuery = q.Encode()
+			rec := newSubtitleResponseRecorder()
+			serveRawSubtitleHTTP(rec, cloned)
+			for k, vals := range rec.header {
+				if strings.EqualFold(k, "Content-Length") {
+					continue
+				}
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			if rec.code != http.StatusOK {
+				w.WriteHeader(rec.code)
+				_, _ = io.WriteString(w, rec.body.String())
+				return
+			}
+			tCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			defer cancel()
+			translated, _, _ := translateWebVTT(tCtx, rec.body.String(), targetLang)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, translated)
+			return
+		}
+		serveRawSubtitleHTTP(w, r)
+	})
+	serveRawSubtitleHTTP = func(w http.ResponseWriter, r *http.Request) {
 		enableCORS(w)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
@@ -2852,7 +3026,7 @@ func newServiceHTTPHandler(port int) http.Handler {
 		}
 
 		http.Error(w, "Faixa de legenda não encontrada no payload do torrent", http.StatusNotFound)
-	})
+	}
 
 	return restrictLegacyPlayback(mux)
 }
@@ -2888,14 +3062,23 @@ func main() {
 	if testErr == nil {
 		testConn.Close()
 		appendLog("Found existing instance on port 4004")
-		targetClass := utf16Ptr("AniriumServiceGUIClass")
-		existingHwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(targetClass)), 0)
-		if existingHwnd != 0 && !options.Headless {
-			appendLog("Restoring existing window")
-			procShowWindow.Call(existingHwnd, SW_RESTORE)
-			procShowWindow.Call(existingHwnd, SW_SHOWNORMAL)
-			procSetForeground.Call(existingHwnd)
-			os.Exit(0)
+		if !options.Headless {
+			targetClass := utf16Ptr("AniriumServiceGUIClass")
+			existingHwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(targetClass)), 0)
+			if existingHwnd != 0 {
+				appendLog("Restoring existing window")
+				procShowWindow.Call(existingHwnd, SW_RESTORE)
+				procShowWindow.Call(existingHwnd, SW_SHOWNORMAL)
+				procSetForeground.Call(existingHwnd)
+				os.Exit(0)
+			}
+			// Fallback via loopback HTTP caso a janela esteja em inicialização ou em outro desktop
+			uiClient := &http.Client{Timeout: 500 * time.Millisecond}
+			if resp, err := uiClient.Post(fmt.Sprintf("http://127.0.0.1:%d/ui/show", options.Port), "application/json", nil); err == nil {
+				_ = resp.Body.Close()
+				appendLog("Requested existing instance to restore window via loopback")
+				os.Exit(0)
+			}
 		}
 	}
 
@@ -2920,23 +3103,29 @@ func main() {
 
 	selectedPort := listener.Addr().(*net.TCPAddr).Port
 
-	// 3. Inicializa o cliente BitTorrent de streaming
-	appendLog("Initializing torrent client...")
-	cl, err := initTorrentClientWithOptions(options)
-	if err == nil {
-		torrentClient = cl
-		defer shutdownTorrentClient()
-		go startStatsTracker()
-		appendLog("Torrent client initialized successfully")
-	} else {
-		appendLog("Torrent client unavailable")
-		if options.Headless {
+	// 3. Modo Headless (testes E2E): inicializa cliente BitTorrent de forma síncrona antes de sinalizar listening
+	if options.Headless {
+		appendLog("Initializing torrent client...")
+		cl, err := initTorrentClientWithOptions(options)
+		if err != nil {
+			appendLog("Torrent client unavailable")
 			listener.Close()
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-	}
-	if options.Headless {
+		swarmMu.Lock()
+		torrentClient = cl
+		swarmMu.Unlock()
+		defer func() {
+			swarmMu.RLock()
+			fn := shutdownTorrentClient
+			swarmMu.RUnlock()
+			if fn != nil {
+				fn()
+			}
+		}()
+		go startStatsTracker()
+		appendLog("Torrent client initialized successfully")
 		json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "listening", "port": selectedPort})
 		ensureGlobalHubRunning()
 		startWSTelemetryLoop()
@@ -2944,7 +3133,48 @@ func main() {
 		return
 	}
 
-	// 4. Inicia o servidor HTTP de streaming sequencial em segundo plano
+	// 4. Modo Desktop GUI: abre a janela nativa imediatamente e inicializa o cache P2P em segundo plano
+	readyCh := make(chan struct{})
+	torrentReadyMu.Lock()
+	torrentReadyCh = readyCh
+	torrentReadyMu.Unlock()
+
+	swarmMu.Lock()
+	currentActiveTitle = "Inicializando cache P2P..."
+	swarmMu.Unlock()
+
+	defer func() {
+		swarmMu.RLock()
+		fn := shutdownTorrentClient
+		swarmMu.RUnlock()
+		if fn != nil {
+			fn()
+		}
+	}()
+
+	go func() {
+		appendLog("Initializing torrent client...")
+		cl, err := initTorrentClientWithOptions(options)
+		swarmMu.Lock()
+		if err == nil {
+			torrentClient = cl
+			if playbackGeneration == 0 {
+				currentActiveTitle = "Aguardando reprodução no Player Pro..."
+			}
+		} else if playbackGeneration == 0 {
+			currentActiveTitle = "Cliente BitTorrent indisponível"
+		}
+		swarmMu.Unlock()
+		close(readyCh)
+		if err == nil {
+			go startStatsTracker()
+			appendLog("Torrent client initialized successfully")
+		} else {
+			appendLog("Torrent client unavailable")
+		}
+	}()
+
+	// 5. Inicia o servidor HTTP de streaming sequencial em segundo plano
 	go func() {
 		appendLog("Starting HTTP streaming server...")
 		ensureGlobalHubRunning()
@@ -2952,7 +3182,7 @@ func main() {
 		startHTTPServer(selectedPort, listener)
 	}()
 
-	// 5. Executa a interface nativa e loop de eventos Win32/Tray na thread principal
+	// 6. Executa a interface nativa e loop de eventos Win32/Tray na thread principal imediatamente
 	appendLog("Calling initNativeWindow...")
 	initNativeWindow(selectedPort)
 	appendLog("Main exiting normally")

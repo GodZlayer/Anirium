@@ -248,15 +248,29 @@ export default function PlayerProComponent({
     qualities: string[];
     audios: string[];
 	 audioChoices?: string[];
+    inventoryScanning?: boolean;
     audioTracks?: Array<{ id: string; language: string; status: string; processingFailed?: boolean }>;
     subtitles: string[];
-    subtitleTracks?: Array<{ id: string; language: string; title?: string }>;
+    subtitleTracks?: Array<{ id: string; language: string; title?: string; ready?: boolean }>;
     variants: Array<{ quality: string; playlistUrl?: string; status: string; processingFailed?: boolean }>;
   } | null>(null);
 
   const bundledSubtitles = serviceManifest?.subtitleBundleVersion === 1;
   const subtitleBundle = useSubtitleBundle({ enabled: bundledSubtitles && isServiceOnline, endpoint: serviceEndpoint, ticket: playbackTicket });
-  const subtitleCatalog = useMemo(() => bundledSubtitles ? Object.values(subtitleTracksForSource(subtitleBundle.state, serviceWindow?.subtitleSource || "")).sort((a, b) => Number(b.embedded) - Number(a.embedded) || a.id.localeCompare(b.id)) : serviceManifest?.subtitleTracks || [], [bundledSubtitles, subtitleBundle.state, serviceWindow?.subtitleSource, serviceManifest]);
+  const subtitleCatalog = useMemo(() => {
+    const manifestTracks = serviceManifest?.subtitleTracks || [];
+    if (!bundledSubtitles) return manifestTracks;
+    const bundledMap = subtitleTracksForSource(subtitleBundle.state, serviceWindow?.subtitleSource || "");
+    const merged: Array<{ id: string; language: string; title?: string; embedded?: boolean }> = Object.values(bundledMap);
+    const seen = new Set(merged.map(track => track.id));
+    for (const track of manifestTracks) {
+      if (track?.id && !seen.has(track.id)) {
+        seen.add(track.id);
+        merged.push(track);
+      }
+    }
+    return merged.sort((a, b) => Number(Boolean(b.embedded)) - Number(Boolean(a.embedded)) || a.id.localeCompare(b.id));
+  }, [bundledSubtitles, subtitleBundle.state, serviceWindow?.subtitleSource, serviceManifest]);
 
   // 2. Opções de vídeo, áudio e legendas declaradas pelo manifesto do Service.
   const [isLoadingSources, setIsLoadingSources] = useState<boolean>(true);
@@ -620,10 +634,28 @@ export default function PlayerProComponent({
   // 4. Matriz unificada de áudios existentes no manifesto.
   const availableAudios = useMemo(() => {
     if (customMediaSrc) return [];
-	if (serviceManifest?.continuousBuffer) return serviceManifest.audioChoices || serviceManifest.audios || [];
-	if (serviceWindow) return (serviceWindow.audioTracks || []).filter(track => track.status === "ready").map(track => track.language);
-    return serviceManifest?.audios || [];
+    const all = Array.from(new Set([
+      ...(serviceManifest?.audioChoices || []),
+      ...(serviceManifest?.audios || []),
+      ...(serviceManifest?.audioTracks || []).map(track => track.language),
+      ...(serviceWindow?.audioTracks || []).map(track => track.language),
+    ].filter(Boolean)));
+    if (serviceManifest?.continuousBuffer || serviceManifest?.windowOnDemand || serviceWindow) {
+      return all;
+    }
+    return serviceManifest?.audios || all;
   }, [serviceManifest, serviceWindow, customMediaSrc]);
+
+  const readyAudios = useMemo(() => {
+    const ready = new Set<string>();
+    for (const track of (serviceWindow?.audioTracks || [])) {
+      if (track.status === "ready" && track.language) ready.add(track.language);
+    }
+    for (const track of (serviceManifest?.audioTracks || [])) {
+      if (track.status === "ready" && track.language) ready.add(track.language);
+    }
+    return ready;
+  }, [serviceManifest, serviceWindow]);
 
   const existingAudios = useMemo(() => customMediaSrc ? [] : Array.from(new Set([
     ...availableAudios,
@@ -899,15 +931,25 @@ export default function PlayerProComponent({
   }, [selectedAudio]);
 
   // URL da legenda selecionada sincronizada com o manifesto do serviço.
+  const selectedTrackInBundle = useMemo(() => {
+    if (!bundledSubtitles || !selectedSubtitle || selectedSubtitle === "Desativado") return false;
+    const tracks = existingSubtitleOptions(subtitleCatalog, selectedSubtitle);
+    const chosenId = tracks.find(track => track.id === selectedSubtitleId)?.id || tracks[0]?.id || "";
+    if (!chosenId) return false;
+    const bundledMap = subtitleTracksForSource(subtitleBundle.state, serviceWindow?.subtitleSource || "");
+    return Boolean(bundledMap[chosenId]);
+  }, [bundledSubtitles, selectedSubtitle, subtitleCatalog, selectedSubtitleId, subtitleBundle.state, serviceWindow?.subtitleSource]);
+
   const subtitleSrc = useMemo(() => {
-    if (bundledSubtitles || !selectedSubtitle || selectedSubtitle === "Desativado" || !isServiceOnline || !playbackTicket) return "";
+    if ((bundledSubtitles && selectedTrackInBundle) || !selectedSubtitle || selectedSubtitle === "Desativado" || !isServiceOnline || !playbackTicket) return "";
     const tracks = existingSubtitleOptions(subtitleCatalog, selectedSubtitle);
     if (!tracks.length || customMediaSrc) return "";
-    const track = tracks[subtitleOption % tracks.length];
+    const track = (bundledSubtitles ? tracks.find(item => item.id === selectedSubtitleId) : null) || tracks[subtitleOption % tracks.length];
+    if (!track) return "";
     // A selected subtitle belongs to the whole episode. Seeking must not
     // replace it with another partial extraction or discard already loaded cues.
     return `${serviceEndpoint}/subtitles?trackId=${encodeURIComponent(track.id)}&playbackTicket=${encodeURIComponent(playbackTicket)}`;
-  }, [bundledSubtitles, selectedSubtitle, subtitleOption, serviceManifest, customMediaSrc, isServiceOnline, serviceEndpoint, playbackTicket]);
+  }, [bundledSubtitles, selectedTrackInBundle, selectedSubtitle, selectedSubtitleId, subtitleOption, subtitleCatalog, customMediaSrc, isServiceOnline, serviceEndpoint, playbackTicket]);
 
   useEffect(() => {
     if (customMediaSrc || !videoRef.current) return;
@@ -1078,7 +1120,7 @@ export default function PlayerProComponent({
   const localSubtitleId = (bundledSubtitles ? localSubtitleOptions.find(track => track.id === selectedSubtitleId)?.id || localSubtitleOptions[0]?.id : localSubtitleOptions[subtitleOption % Math.max(1, localSubtitleOptions.length)]?.id) || "";
   const localSubtitle = useMemo(() => selectBundledSubtitle(subtitleBundle.state, localSubtitleId, currentTime, serviceWindow?.subtitleSource || ""), [subtitleBundle.state, localSubtitleId, currentTime, serviceWindow?.subtitleSource]);
 
-  const safeSubtitleCues = useMemo(() => applySafeCueDurations(bundledSubtitles ? localSubtitle.cues : parsedCues), [bundledSubtitles, localSubtitle.cues, parsedCues]);
+  const safeSubtitleCues = useMemo(() => applySafeCueDurations((bundledSubtitles && selectedTrackInBundle) ? localSubtitle.cues : parsedCues), [bundledSubtitles, selectedTrackInBundle, localSubtitle.cues, parsedCues]);
 
   // Recompute even while paused or immediately after a track finishes loading.
   // Every subtitle language uses the same episode clock, not local HLS time.
@@ -1095,12 +1137,12 @@ export default function PlayerProComponent({
 	}, [subtitleSrc, localSubtitleId]);
 
   useEffect(() => {
-    if (!bundledSubtitles) return;
+    if (!bundledSubtitles || !selectedTrackInBundle) return;
     const disabled = !selectedSubtitle || selectedSubtitle === "Desativado";
     setSubtitleLoadStatus(disabled ? "off" : subtitleBundle.error ? "connection-error" : localSubtitle.status);
     setSubtitleCoverageEnd(localSubtitle.coverageEnd);
     setSubtitleManualRequired(localSubtitle.unverified);
-  }, [bundledSubtitles, selectedSubtitle, subtitleBundle.error, localSubtitle]);
+  }, [bundledSubtitles, selectedTrackInBundle, selectedSubtitle, subtitleBundle.error, localSubtitle]);
 
   const handleVolumeChange = (newVal: number) => {
     const clamped = Math.max(0, Math.min(100, newVal));
@@ -1245,7 +1287,10 @@ export default function PlayerProComponent({
     setCurrentTime(curr);
     if (!customMediaSrc && !cacheWatchedNotifiedRef.current && dur > 300 && curr >= dur - 300) {
       cacheWatchedNotifiedRef.current = true;
-      const retentionKey = catalogIdentity?.episodeId || (anime.mal_id > 0 ? `mal:${anime.mal_id}:ep:${currentEp}` : playbackEntityKey);
+      const seasonNum = Math.max(1, currentSeasonIdx + 1);
+      const retentionKey = catalogIdentity?.episodeId
+        ? `ep:${catalogIdentity.episodeId.toLowerCase()}`
+        : (anime.mal_id > 0 ? `mal:${anime.mal_id}:s${seasonNum}e${currentEp}` : playbackEntityKey);
       fetch(`${serviceEndpoint}/api/cache/episode-watched`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1616,8 +1661,20 @@ export default function PlayerProComponent({
             )}
 
 
+            {/* Overlay central de loading ao carregar qualidade, áudio ou legenda sob demanda */}
+            {!playbackError && !customMediaSrc && (windowPending || (selectedSubtitle !== "Desativado" && subtitleLoadStatus === "loading")) && (
+              <div role="status" aria-live="polite" className="absolute inset-0 z-30 flex items-center justify-center bg-black/55 backdrop-blur-sm pointer-events-none">
+                <div className="flex flex-col items-center gap-3 px-6 py-4 rounded-2xl bg-[#0E1118]/90 border border-[#FFC766]/40 shadow-2xl">
+                  <RefreshCw className="w-8 h-8 text-[#FFC766] animate-spin" />
+                  <span className="text-xs font-semibold text-[#FFF9F0]">
+                    {windowPending ? "Carregando mídia selecionada…" : "Carregando legenda…"}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Ícone flutuante sutil de play/pause no centro ao clicar */}
-            {!isPlaying && (
+            {!isPlaying && !(windowPending || (selectedSubtitle !== "Desativado" && subtitleLoadStatus === "loading")) && (
               <div className="absolute inset-0 flex items-center justify-center bg-[color:var(--wc-bgBase)]/25 pointer-events-none transition-all">
                 <div className="w-16 h-16 rounded-full bg-[#0B0B0D]/80 border border-[#FFC766]/50 flex items-center justify-center shadow-2xl backdrop-blur-sm">
                   <Play className="w-8 h-8 text-[#FFC766] fill-current ml-1" />
@@ -1889,26 +1946,35 @@ export default function PlayerProComponent({
               </button>
 
               {showAudioMenu && !customMediaSrc && (
-                <div className="absolute bottom-full right-0 mb-2 w-48 bg-[#1A1A1F] border border-[#3A3A43] rounded-2xl shadow-2xl p-1.5 space-y-1 z-40">
-                  <div className="text-[10px] font-mono text-[#EADCC8]/60 px-2 py-0.5 uppercase">Faixa de Áudio</div>
-                  {existingAudios.map((aud) => (
-                    <button
-                      key={aud}
-                      disabled={!availableAudios.includes(aud)}
-                      title={availableAudios.includes(aud) ? "" : serviceManifest?.audioTracks?.find(track => track.language === aud)?.status === "stalled" ? "Processamento interrompido" : "Preparando faixa"}
-                      onClick={() => {
-                        manualAudioRef.current = true;
-                        setSelectedAudio(aud);
-                        setShowAudioMenu(false);
-                      }}
-                      className={`w-full text-left px-2 py-1.5 rounded-xl text-xs flex items-center justify-between transition disabled:opacity-50 disabled:cursor-wait ${
-                        selectedAudio === aud ? "bg-[#FFC766] text-[#0B0B0D] font-bold" : "text-[#FFF9F0] hover:bg-[#23232A]"
-                      }`}
-                    >
-                      <span className="truncate">{aud}{!availableAudios.includes(aud) ? " • aguardando" : ""}</span>
-                      {selectedAudio === aud && <Check className="w-3 h-3 flex-shrink-0" />}
-                    </button>
-                  ))}
+                <div className="absolute bottom-full right-0 mb-2 w-56 bg-[#1A1A1F] border border-[#3A3A43] rounded-2xl shadow-2xl p-1.5 space-y-1 z-40">
+                  <div className="text-[10px] font-mono text-[#EADCC8]/60 px-2 py-0.5 uppercase flex items-center justify-between">
+                    <span>Faixa de Áudio</span>
+                    {serviceManifest?.inventoryScanning && <RefreshCw className="w-3 h-3 text-[#FFC766] animate-spin" />}
+                  </div>
+                  {existingAudios.map((aud) => {
+                    const isReady = readyAudios.has(aud);
+                    const isLoadingThis = windowPending && selectedAudio === aud;
+                    return (
+                      <button
+                        key={aud}
+                        title={isReady ? "Pronta no cache local" : "Carrega sob demanda ao selecionar"}
+                        onClick={() => {
+                          manualAudioRef.current = true;
+                          setSelectedAudio(aud);
+                          setShowAudioMenu(false);
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded-xl text-xs flex items-center justify-between gap-2 transition ${
+                          selectedAudio === aud ? "bg-[#FFC766] text-[#0B0B0D] font-bold" : "text-[#FFF9F0] hover:bg-[#23232A]"
+                        }`}
+                      >
+                        <span className="truncate">{aud}</span>
+                        <span className="flex items-center gap-1 flex-shrink-0 text-[10px] opacity-80">
+                          {isLoadingThis ? <RefreshCw className="w-3 h-3 animate-spin text-[#FFC766]" /> : (isReady ? "⚡" : null)}
+                          {selectedAudio === aud && <Check className="w-3 h-3 flex-shrink-0" />}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

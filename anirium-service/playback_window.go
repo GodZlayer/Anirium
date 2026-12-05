@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -254,9 +255,74 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 	}
 	defer retireMediaDirectory(window.ctx, dir)()
 	videoID := window.ID + "-video"
+	swarmMu.RLock()
+	generation := playbackGeneration
+	swarmMu.RUnlock()
+	epKey := ""
+	usePersistentHLS := !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1"
+	if usePersistentHLS {
+		epKey = currentEpisodeRetentionKey()
+	}
 	workContext, cancelWork := context.WithCancel(window.ctx)
 	defer cancelWork()
 	prefSources := inputs.preferredVideoSources(window.Quality, sources)
+
+	// Fast path: if a previously muxed HLS window for this exact episode/quality/audio/source
+	// exists on disk, materialize it via hardlinks in <5ms without invoking FFmpeg at all.
+	if usePersistentHLS && epKey != "" && window.Audio != "" && len(candidates) == 1 && len(prefSources) > 0 {
+		sourceKeys := make([]string, 0, len(prefSources))
+		keyToSource := make(map[string]string, len(prefSources))
+		for _, s := range prefSources {
+			if k := sourceStorageKey(s); k != "" {
+				sourceKeys = append(sourceKeys, k)
+				if _, exists := keyToSource[k]; !exists {
+					keyToSource[k] = s
+				}
+			}
+		}
+		muxedVariant := window.Quality + "_" + window.Audio
+		combinedDir := filepath.Join(dir, "combined")
+		if cachedMux, matchedKey, ok := globalEpisodeStorage.lookupHLSTrackWindow(epKey, "muxed", muxedVariant, sourceKeys, window.Start, window.Duration, combinedDir); ok {
+			matchedSource := keyToSource[matchedKey]
+			if matchedSource == "" {
+				matchedSource = prefSources[0]
+			}
+			inputs.rememberVideoProducer(window.Quality, matchedSource)
+			audioID := fmt.Sprintf("%s-audio-0", window.ID)
+			videoRuntime := &variantRuntime{
+				MixVariant:  MixVariant{ID: videoID, Quality: window.Quality, Status: "ready", ProcessingComplete: true, BufferedSeconds: cachedMux.DeliveredDuration, Bandwidth: cachedMux.Bandwidth},
+				Dir:         cachedMux.Dir,
+				videoSource: matchedSource,
+				muxedAudio:  true,
+			}
+			audioRuntime := &variantRuntime{
+				MixVariant: MixVariant{ID: audioID, Status: "ready", ProcessingComplete: true, BufferedSeconds: cachedMux.DeliveredDuration},
+				Dir:        cachedMux.Dir,
+			}
+			tracks := []AudioTrack{{
+				ID:                 audioID,
+				Language:           candidates[0].Language,
+				Status:             "ready",
+				ProcessingFailed:   false,
+				ProcessingComplete: true,
+				PlaylistURL:        "/hls/" + audioID + "/index.m3u8",
+			}}
+			runtimes := map[string]*variantRuntime{
+				videoID: videoRuntime,
+				audioID: audioRuntime,
+			}
+			appendLog(fmt.Sprintf("[EpisodeCache] HLS muxed HIT ep=%s q=%s a=%s start=%.0fs dur=%.1fs", epKey, window.Quality, window.Audio, window.Start, cachedMux.DeliveredDuration))
+			subInputs, subSource, subStart, subDuration, subCtx, subSpeculative := inputs, matchedSource, window.Start, window.Duration, window.ctx, window.isPrefetch
+			go func() {
+				_ = prepareWindowSubtitlesWithMode(subCtx, subInputs, subSource, subStart, subDuration, subSpeculative)
+			}()
+			swarmMu.Lock()
+			window.SubtitleSource = publicSubtitleSource(matchedSource)
+			swarmMu.Unlock()
+			finishPlaybackWindow(window, runtimes, tracks, nil)
+			return
+		}
+	}
 	var fastSubDone chan struct{}
 	if os.Getenv("ANIRIUM_E2E_CHILD") != "1" && len(prefSources) > 0 && math.Abs(window.Start-window.TimelineStart) < 0.05 {
 		fastSubDone = make(chan struct{})
@@ -273,8 +339,84 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 	}
 	videoDone := make(chan videoResult, 1)
 	go func() {
-		runtime, err := buildPlaybackWindowVideo(workContext, window, inputs, sources, dir)
-		videoDone <- videoResult{runtime: runtime, err: err}
+		if cached, ok := lookupTrackBuffer(generation, "video", window.Quality, window.Start, dir); ok {
+			videoDone <- videoResult{
+				runtime: &variantRuntime{
+					MixVariant:  MixVariant{ID: videoID, Quality: window.Quality, Status: "ready", ProcessingComplete: true, BufferedSeconds: cached.DeliveredDuration, Bandwidth: cached.Bandwidth},
+					Dir:         cached.Dir,
+					videoSource: cached.VideoSource,
+				},
+			}
+			return
+		}
+		if usePersistentHLS && epKey != "" && len(prefSources) > 0 {
+			sourceKeys := make([]string, 0, len(prefSources))
+			keyToSource := make(map[string]string, len(prefSources))
+			for _, s := range prefSources {
+				if k := sourceStorageKey(s); k != "" {
+					sourceKeys = append(sourceKeys, k)
+					if _, exists := keyToSource[k]; !exists {
+						keyToSource[k] = s
+					}
+				}
+			}
+			if diskWorkDir, mkErr := os.MkdirTemp("", "anirium-trackbuf-v-"); mkErr == nil {
+				if cachedDisk, matchedKey, ok := globalEpisodeStorage.lookupHLSTrackWindow(epKey, "video", window.Quality, sourceKeys, window.Start, window.Duration, diskWorkDir); ok {
+					matchedSource := keyToSource[matchedKey]
+					if matchedSource == "" {
+						matchedSource = prefSources[0]
+					}
+					cachedDisk.Generation = generation
+					cachedDisk.VideoSource = matchedSource
+					if !storeTrackBuffer(*cachedDisk) {
+						retireMediaDirectory(window.ctx, diskWorkDir)
+					}
+					inputs.rememberVideoProducer(window.Quality, matchedSource)
+					appendLog(fmt.Sprintf("[EpisodeCache] HLS video HIT ep=%s q=%s start=%.0fs dur=%.1fs", epKey, window.Quality, window.Start, cachedDisk.DeliveredDuration))
+					videoDone <- videoResult{
+						runtime: &variantRuntime{
+							MixVariant:  MixVariant{ID: videoID, Quality: window.Quality, Status: "ready", ProcessingComplete: true, BufferedSeconds: cachedDisk.DeliveredDuration, Bandwidth: cachedDisk.Bandwidth},
+							Dir:         cachedDisk.Dir,
+							videoSource: matchedSource,
+						},
+					}
+					return
+				}
+				_ = os.RemoveAll(diskWorkDir)
+			}
+		}
+		videoWorkDir, mkErr := os.MkdirTemp("", "anirium-trackbuf-v-")
+		if mkErr != nil {
+			videoDone <- videoResult{err: mkErr}
+			return
+		}
+		runtime, err := buildPlaybackWindowVideo(workContext, window, inputs, sources, videoWorkDir)
+		if err != nil {
+			_ = os.RemoveAll(videoWorkDir)
+			videoDone <- videoResult{err: err}
+			return
+		}
+		if usePersistentHLS && epKey != "" && runtime.videoSource != "" {
+			if srcKey := sourceStorageKey(runtime.videoSource); srcKey != "" {
+				globalEpisodeStorage.saveHLSTrackWindow(epKey, "video", window.Quality, srcKey, window.Start, window.Duration, runtime.BufferedSeconds, runtime.Bandwidth, runtime.Dir)
+			}
+			resolved := resolveMediaSource(runtime.videoSource)
+			go globalEpisodeStorage.recordPreferredMagnet(epKey, resolved.Magnet, resolved.FilePath)
+		}
+		if !storeTrackBuffer(trackBufferEntry{
+			Generation:        generation,
+			Kind:              "video",
+			Variant:           window.Quality,
+			Start:             window.Start,
+			Duration:          window.Duration,
+			DeliveredDuration: runtime.BufferedSeconds,
+			Dir:               runtime.Dir,
+			Bandwidth:         runtime.Bandwidth,
+			VideoSource:       runtime.videoSource,
+		}) {
+			retireMediaDirectory(window.ctx, videoWorkDir)
+		}
+		videoDone <- videoResult{runtime: runtime, err: nil}
 	}()
 	runtimes := map[string]*variantRuntime{}
 	tracks := make([]AudioTrack, len(candidates))
@@ -286,6 +428,37 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 			defer jobs.Done()
 			id := fmt.Sprintf("%s-audio-%d", window.ID, index)
 			track := AudioTrack{ID: id, Language: candidate.Language, Status: "stalled", ProcessingFailed: true}
+			if cached, ok := lookupTrackBuffer(generation, "audio", candidate.Language, window.Start, dir); ok {
+				track.Status, track.ProcessingFailed, track.ProcessingComplete = "ready", false, true
+				track.PlaylistURL = "/hls/" + id + "/index.m3u8"
+				resultsMu.Lock()
+				runtimes[id] = &variantRuntime{MixVariant: MixVariant{ID: id, Status: "ready", ProcessingComplete: true, BufferedSeconds: cached.DeliveredDuration}, Dir: cached.Dir}
+				resultsMu.Unlock()
+				tracks[index] = track
+				return
+			}
+			if usePersistentHLS && epKey != "" {
+				candKeys := []string{}
+				if k := sourceStorageKey(candidate.Source); k != "" {
+					candKeys = append(candKeys, k)
+				}
+				if diskAudioDir, mkErr := os.MkdirTemp("", "anirium-trackbuf-a-"); mkErr == nil {
+					if cachedDisk, _, ok := globalEpisodeStorage.lookupHLSTrackWindow(epKey, "audio", candidate.Language, candKeys, window.Start, window.Duration, diskAudioDir); ok {
+						cachedDisk.Generation = generation
+						if !storeTrackBuffer(*cachedDisk) {
+							retireMediaDirectory(window.ctx, diskAudioDir)
+						}
+						track.Status, track.ProcessingFailed, track.ProcessingComplete = "ready", false, true
+						track.PlaylistURL = "/hls/" + id + "/index.m3u8"
+						resultsMu.Lock()
+						runtimes[id] = &variantRuntime{MixVariant: MixVariant{ID: id, Status: "ready", ProcessingComplete: true, BufferedSeconds: cachedDisk.DeliveredDuration}, Dir: cachedDisk.Dir}
+						resultsMu.Unlock()
+						tracks[index] = track
+						return
+					}
+					_ = os.RemoveAll(diskAudioDir)
+				}
+			}
 			releaseSlot, err := acquireMediaSlot(workContext, audioTranscodeSlots)
 			if err != nil {
 				tracks[index] = track
@@ -305,7 +478,17 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 				if err != nil {
 					continue
 				}
-				audioDir := filepath.Join(dir, fmt.Sprintf("audio-%d-%d", index, rank))
+				audioParent, mkErr := os.MkdirTemp("", "anirium-trackbuf-a-")
+				if mkErr != nil {
+					release()
+					continue
+				}
+				audioDir := filepath.Join(audioParent, fmt.Sprintf("audio-%d-%d", index, rank))
+				if mkErr = os.MkdirAll(audioDir, 0o755); mkErr != nil {
+					_ = os.RemoveAll(audioParent)
+					release()
+					continue
+				}
 				err = transcodeAudioWindowWithOwnedSlot(workContext, input, audioDir, alternative.StreamIndex, config, window.Start, window.Duration)
 				release()
 				if err == nil {
@@ -313,7 +496,26 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 					if readErr == nil && complete && len(segments) > 0 {
 						delivered, durationErr := windowSegmentDuration(segments)
 						if durationErr != nil {
+							_ = os.RemoveAll(audioParent)
 							continue
+						}
+						if usePersistentHLS && epKey != "" {
+							if srcKey := sourceStorageKey(alternative.Source); srcKey != "" {
+								globalEpisodeStorage.saveHLSTrackWindow(epKey, "audio", candidate.Language, srcKey, window.Start, window.Duration, delivered, 0, audioDir)
+							}
+							resolvedAlt := resolveMediaSource(alternative.Source)
+							go globalEpisodeStorage.recordPreferredMagnet(epKey, resolvedAlt.Magnet, resolvedAlt.FilePath)
+						}
+						if !storeTrackBuffer(trackBufferEntry{
+							Generation:        generation,
+							Kind:              "audio",
+							Variant:           candidate.Language,
+							Start:             window.Start,
+							Duration:          window.Duration,
+							DeliveredDuration: delivered,
+							Dir:               audioDir,
+						}) {
+							retireMediaDirectory(window.ctx, audioParent)
 						}
 						track.Status, track.ProcessingFailed, track.ProcessingComplete = "ready", false, true
 						track.PlaylistURL = "/hls/" + id + "/index.m3u8"
@@ -323,6 +525,7 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 						break
 					}
 				}
+				_ = os.RemoveAll(audioParent)
 			}
 			tracks[index] = track
 		}(index, candidate)
@@ -358,15 +561,13 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 			finishPlaybackWindow(window, nil, tracks, err)
 			return
 		}
-		oldVideoDir, oldAudioDir := video.runtime.Dir, audio.Dir
+		if usePersistentHLS && epKey != "" && video.runtime.videoSource != "" {
+			if srcKey := sourceStorageKey(video.runtime.videoSource); srcKey != "" {
+				globalEpisodeStorage.saveHLSTrackWindow(epKey, "muxed", window.Quality+"_"+window.Audio, srcKey, window.Start, window.Duration, delivered, video.runtime.Bandwidth, combinedDir)
+			}
+		}
 		video.runtime.Dir, video.runtime.BufferedSeconds, video.runtime.muxedAudio = combinedDir, delivered, true
 		audio.Dir, audio.BufferedSeconds = combinedDir, delivered
-		if oldVideoDir != "" && oldVideoDir != combinedDir {
-			_ = os.RemoveAll(oldVideoDir)
-		}
-		if oldAudioDir != "" && oldAudioDir != combinedDir {
-			_ = os.RemoveAll(oldAudioDir)
-		}
 	}
 	if os.Getenv("ANIRIUM_E2E_CHILD") == "1" {
 		_ = prepareWindowSubtitles(window.ctx, inputs, video.runtime.videoSource, window.Start, window.Duration)

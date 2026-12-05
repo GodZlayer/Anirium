@@ -3,9 +3,10 @@ package main
 import (
 	"encoding/hex"
 	"math"
+	"os"
 	"strconv"
-	"testing"
 	"strings"
+	"testing"
 )
 
 // Protected by swarmMu. Metadata compatibility does not prove edit identity;
@@ -110,6 +111,9 @@ func releaseExcludedSourceTorrentsLocked() {
 	}
 	for _, job := range retiringPlaybacks {
 		retained = append(retained, job.magnets...)
+	}
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		retained = append(retained, globalEpisodeStorage.retainedMagnets()...)
 	}
 	dropPlaybackTorrents(torrentClient, unretainedMagnets(playbackMagnets, retained))
 }

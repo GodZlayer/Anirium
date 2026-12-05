@@ -838,6 +838,71 @@
             color: #6EE7B7;
         }
 
+        .sub-badge.ondemand {
+            background: rgba(255, 255, 255, 0.06);
+            color: rgba(255, 255, 255, 0.6);
+            font-weight: 700;
+            letter-spacing: 0.02em;
+        }
+
+        .sub-badge.ai {
+            background: rgba(168, 85, 247, 0.22);
+            color: #D8B4FE;
+        }
+
+        .sub-badge.loading {
+            background: rgba(255, 199, 102, 0.22);
+            color: var(--accent);
+        }
+
+        .opt-spinner {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            border: 2px solid rgba(255, 199, 102, 0.25);
+            border-top-color: var(--accent);
+            animation: spin 0.75s linear infinite;
+            display: inline-block;
+            flex-shrink: 0;
+        }
+
+        #media-loading-overlay {
+            position: absolute;
+            inset: 0;
+            z-index: 38;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            background: rgba(8, 10, 15, 0.54);
+            backdrop-filter: blur(4px);
+            pointer-events: none;
+        }
+
+        #media-loading-card {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            padding: 18px 26px;
+            border-radius: 18px;
+            background: rgba(14, 17, 24, 0.9);
+            border: 1px solid rgba(255, 199, 102, 0.35);
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
+            color: #FFF9F0;
+            font-size: 13px;
+            font-weight: 700;
+            text-align: center;
+        }
+
+        #media-loading-ring {
+            width: 34px;
+            height: 34px;
+            border-radius: 50%;
+            border: 3px solid rgba(255, 199, 102, 0.22);
+            border-top-color: var(--accent);
+            animation: spin 0.8s linear infinite;
+        }
+
         .popover-item:hover {
             background: rgba(255, 199, 102, 0.15);
             color: var(--accent);
@@ -1243,6 +1308,14 @@
         <!-- Overlay Dinâmico de Legendas WebVTT -->
         <div id="subtitle-overlay" style="display: none;">
             <div id="subtitle-text"></div>
+        </div>
+
+        <!-- Overlay Central de Loading ao Carregar Opção Sob Demanda -->
+        <div id="media-loading-overlay" aria-live="polite">
+            <div id="media-loading-card">
+                <div id="media-loading-ring"></div>
+                <span id="media-loading-text">Carregando...</span>
+            </div>
         </div>
 
         <!-- Botões Flutuantes: Pular OP / ED e Próximo Episódio -->
@@ -2436,8 +2509,10 @@
             updateStartupStagesUI({ subtitleReady: true });
             dom.centralOverlay.style.display = 'none';
             if (dom.video && dom.video.paused) {
-                if (!(state.wpLocked && state.wpPhase === 'stabilizing')) {
+                if (!state.wpLocked && !isWatchPartySyncHold() && !(window.parent && window.parent !== window && window.parent.AniriumWatchParty?.getActiveCode?.())) {
                     dom.video.play().catch(() => {});
+                } else if (window.parent && window.parent !== window) {
+                    try { window.parent.postMessage({ type: 'anirium:player:ready' }, '*'); } catch {}
                 }
             }
             updateSubtitleCue(getEpisodeTime());
@@ -2649,7 +2724,7 @@
             dom.iconPause.style.display = 'block';
             resetIdleTimer();
             if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
-                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'play', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
+                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'play', positionSeconds: Number((getEpisodeTime() || 0).toFixed(2)) }, '*'); } catch {}
             }
         });
 
@@ -2658,13 +2733,13 @@
             dom.iconPause.style.display = 'none';
             resetIdleTimer();
             if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
-                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'pause', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
+                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'pause', positionSeconds: Number((getEpisodeTime() || 0).toFixed(2)) }, '*'); } catch {}
             }
         });
 
         dom.video.addEventListener('seeked', () => {
             if (!state.wpLocked && !isWatchPartySyncHold() && Date.now() > (state.wpSuppressLeaderControlUntil || 0) && window.parent && window.parent !== window) {
-                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'seek', positionSeconds: Math.floor(getEpisodeTime() || 0) }, '*'); } catch {}
+                try { window.parent.postMessage({ type: 'anirium:wp:leader-control', action: 'seek', positionSeconds: Number((getEpisodeTime() || 0).toFixed(2)) }, '*'); } catch {}
             }
         });
 
@@ -3267,6 +3342,15 @@
             const atAligned = Number.isFinite(atSeconds) ? Math.floor(Math.max(blockStart, atSeconds) / 4) * 4 : blockStart;
             const reqKey = `${trackKey}:${fast ? `fast:${atAligned}` : 'full'}:${blockStart}`;
             if (state.inFlightSubtitleRequests.has(reqKey)) return false;
+            if (fast && !immediate) {
+                const fastPrefix = `${trackKey}:fast:`;
+                const blockSuffix = `:${blockStart}`;
+                for (const k of state.inFlightSubtitleRequests.keys()) {
+                    if (k.startsWith(fastPrefix) && k.endsWith(blockSuffix)) {
+                        return false;
+                    }
+                }
+            }
             const coolKey = `${trackKey}:${fast ? `fast:${atAligned}` : 'full'}:${blockStart}`;
             if (!immediate && subtitleRetryCooldowns[coolKey] && Date.now() < subtitleRetryCooldowns[coolKey]) {
                 return false;
@@ -3385,8 +3469,10 @@
 
         function handleWSSubtitleData(p) {
             if (!p || !p.trackId) return;
-            const isCurrent = p.trackId === state.selectedSubtitleTrackId;
-            const isPendingUpgrade = p.trackId === state.pendingUpgradeSubtitleTrackId;
+            const isCurrent = p.trackId === state.selectedSubtitleTrackId
+                || (typeof state.selectedSubtitleTrackId === 'string' && state.selectedSubtitleTrackId.endsWith(`:${p.trackId}`));
+            const isPendingUpgrade = p.trackId === state.pendingUpgradeSubtitleTrackId
+                || (typeof state.pendingUpgradeSubtitleTrackId === 'string' && state.pendingUpgradeSubtitleTrackId.endsWith(`:${p.trackId}`));
             if (!isCurrent && !isPendingUpgrade) return;
 
             if (subtitleFetchSafetyTimer) {
@@ -3567,6 +3653,14 @@
             if (!keepExistingCues) {
                 state.selectedSubtitleTrackId = trackId;
                 state.pendingUpgradeSubtitleTrackId = '';
+                if (!targetTrack || !targetTrack.ready) {
+                    state.loadingSubtitleId = trackId;
+                    if (dom.video && !dom.video.paused) {
+                        state.wasPlayingBeforeSubLoad = true;
+                        try { dom.video.pause(); } catch (e) {}
+                    }
+                    setMediaSwitchLoading(true, String(trackId).startsWith('translated-') ? 'Traduzindo legenda...' : 'Carregando legenda...');
+                }
                 renderSubMenu();
             }
 
@@ -3831,21 +3925,61 @@
         // ==========================================
         //  POPULANDO MENUS SUSPENSOS DE MÍDIA
         // ==========================================
+        let mediaSwitchSafetyTimer = null;
+        function setMediaSwitchLoading(active, message) {
+            const overlay = document.getElementById('media-loading-overlay');
+            const text = document.getElementById('media-loading-text');
+            if (mediaSwitchSafetyTimer) {
+                clearTimeout(mediaSwitchSafetyTimer);
+                mediaSwitchSafetyTimer = null;
+            }
+            if (!overlay || !text) return;
+            if (active) {
+                text.innerText = message || 'Carregando...';
+                overlay.style.display = 'flex';
+                mediaSwitchSafetyTimer = setTimeout(() => {
+                    overlay.style.display = 'none';
+                    state.switchingQuality = '';
+                    state.switchingAudio = '';
+                    state.loadingSubtitleId = '';
+                    if (state.wasPlayingBeforeSwitch || state.wasPlayingBeforeSubLoad) {
+                        state.wasPlayingBeforeSwitch = false;
+                        state.wasPlayingBeforeSubLoad = false;
+                        if (dom.video && dom.video.paused) dom.video.play().catch(() => {});
+                    }
+                    renderQualityMenu();
+                    renderAudioMenu();
+                    renderSubMenu();
+                }, 20000);
+            } else {
+                overlay.style.display = 'none';
+            }
+        }
+
         function renderQualityMenu() {
             const m = state.manifest || {};
             const rawQualities = Array.isArray(m.qualities) ? m.qualities : [];
-            const qualityOrder = ['1080p', '720p', '480p', '360p'];
-            const qualities = [...rawQualities].sort((a, b) => {
-                const idxA = qualityOrder.indexOf(a);
-                const idxB = qualityOrder.indexOf(b);
+            const qualityOrder = ['4k', '2160p', '1440p', '1080p', '720p', '480p', '360p'];
+            const qualities = [...new Set(rawQualities)].sort((a, b) => {
+                const idxA = qualityOrder.indexOf(String(a).toLowerCase());
+                const idxB = qualityOrder.indexOf(String(b).toLowerCase());
                 if (idxA !== -1 && idxB !== -1) return idxA - idxB;
                 if (idxA !== -1) return -1;
                 if (idxB !== -1) return 1;
-                return a.localeCompare(b);
+                return String(a).localeCompare(String(b));
             });
+            const readyQualities = new Set();
+            if (Array.isArray(m.variants)) {
+                m.variants.forEach(v => { if (v && v.status === 'ready' && v.quality) readyQualities.add(v.quality); });
+            }
+            if (state.currentWindow && state.currentWindow.status === 'ready' && state.currentWindow.quality) {
+                readyQualities.add(state.currentWindow.quality);
+            }
 
-            dom.btnQuality.innerText = state.selectedQuality || 'HD';
-            const nextQualitySig = JSON.stringify([qualities, state.selectedQuality, Boolean(state.inventoryScanning)]);
+            dom.btnQuality.innerHTML = state.switchingQuality
+                ? `<span class="opt-spinner" style="margin-right:4px;vertical-align:middle;"></span>${escapeHtml(state.selectedQuality || 'HD')}`
+                : escapeHtml(state.selectedQuality || 'HD');
+            const nextQualitySig = JSON.stringify([qualities, Array.from(readyQualities), state.selectedQuality, state.switchingQuality || '', Boolean(state.inventoryScanning)]);
             if (state.qualityMenuSig === nextQualitySig && dom.cardQuality.innerHTML !== '') {
                 return;
             }
@@ -3854,27 +3988,55 @@
             dom.cardQuality.innerHTML = `
                 <div class="popover-header">
                     <span>QUALIDADE DE VÍDEO</span>
-                    <span style="font-size: 9px; ${state.inventoryScanning ? 'color: var(--accent);' : 'opacity: 0.7;'}">${state.inventoryScanning ? `⟳ Sondando (${qualities.length})` : `${qualities.length} opções`}</span>
+                    <span style="display:inline-flex;align-items:center;gap:5px;font-size: 9px; ${state.inventoryScanning ? 'color: var(--accent);' : 'opacity: 0.7;'}">${state.inventoryScanning ? `<span class="opt-spinner"></span> ${qualities.length}` : `${qualities.length} opções`}</span>
                 </div>
                 <div class="popover-scroll-area">
-                    ${qualities.map(q => `
+                    ${qualities.map(q => {
+                        const isSwitching = state.switchingQuality === q;
+                        const isReady = readyQualities.has(q);
+                        const statusBadge = isSwitching
+                            ? '<span class="opt-spinner" title="Carregando qualidade..."></span>'
+                            : (isReady ? '<span class="sub-badge ready" title="Pronta no cache">⚡</span>' : '');
+                        return `
                         <button type="button" class="popover-item ${state.selectedQuality === q ? 'active' : ''}" onclick="selectQuality('${q}')">
                             <span>${q}</span>
-                            ${state.selectedQuality === q ? '<span>✓</span>' : ''}
+                            <span style="display:flex;align-items:center;gap:5px;">${statusBadge}${state.selectedQuality === q ? '<span>✓</span>' : ''}</span>
                         </button>
-                    `).join('')}
+                    `;
+                    }).join('')}
                 </div>
             `;
         }
 
         function renderAudioMenu() {
             const m = state.manifest || {};
-            const rawAudios = Array.isArray(m.audioChoices) && m.audioChoices.length > 0
-                ? m.audioChoices
-                : (Array.isArray(m.audios) ? m.audios : []);
+            const merged = [];
+            const seen = new Set();
+            const addAudio = (lang) => {
+                const v = String(lang || '').trim();
+                if (!v || seen.has(v)) return;
+                seen.add(v);
+                merged.push(v);
+            };
+            if (Array.isArray(m.audioChoices)) m.audioChoices.forEach(addAudio);
+            if (Array.isArray(m.audios)) m.audios.forEach(addAudio);
+            if (Array.isArray(m.audioTracks)) m.audioTracks.forEach(t => addAudio(t && t.language));
 
-            const audios = [...rawAudios].sort((a, b) => langLabel(a).localeCompare(langLabel(b)));
-            const nextAudioSig = JSON.stringify([audios, state.selectedAudio, Boolean(state.inventoryScanning)]);
+            const readyAudios = new Set();
+            if (Array.isArray(m.audioTracks)) {
+                m.audioTracks.forEach(t => { if (t && t.status === 'ready' && t.language) readyAudios.add(t.language); });
+            }
+            if (state.currentWindow && state.currentWindow.status === 'ready' && state.currentWindow.audio) {
+                readyAudios.add(state.currentWindow.audio);
+            }
+
+            const audios = [...merged].sort((a, b) => {
+                const ra = langSortRank(a);
+                const rb = langSortRank(b);
+                if (ra !== rb) return ra - rb;
+                return langLabel(a).localeCompare(langLabel(b));
+            });
+            const nextAudioSig = JSON.stringify([audios, Array.from(readyAudios), state.selectedAudio, state.switchingAudio || '', Boolean(state.inventoryScanning)]);
             if (state.audioMenuSig === nextAudioSig && dom.cardAudio.innerHTML !== '') {
                 return;
             }
@@ -3883,15 +4045,23 @@
             dom.cardAudio.innerHTML = `
                 <div class="popover-header">
                     <span>FAIXAS DE ÁUDIO</span>
-                    <span style="font-size: 9px; ${state.inventoryScanning ? 'color: var(--accent);' : 'opacity: 0.7;'}">${state.inventoryScanning ? `⟳ Sondando (${audios.length})` : `${audios.length} faixas`}</span>
+                    <span style="display:inline-flex;align-items:center;gap:5px;font-size: 9px; ${state.inventoryScanning ? 'color: var(--accent);' : 'opacity: 0.7;'}">${state.inventoryScanning ? `<span class="opt-spinner"></span> ${audios.length}` : `${audios.length} faixas`}</span>
                 </div>
                 <div class="popover-scroll-area">
-                    ${audios.map(a => `
+                    ${audios.map(a => {
+                        const isSwitching = state.switchingAudio === a;
+                        const isReady = readyAudios.has(a);
+                        const statusBadge = isSwitching
+                            ? '<span class="opt-spinner" title="Carregando faixa de áudio..."></span>'
+                            : (isReady ? '<span class="sub-badge ready" title="Pronta no cache">⚡</span>' : '');
+                        return `
                         <button type="button" class="popover-item ${state.selectedAudio === a ? 'active' : ''}" onclick="selectAudio('${a}')">
                             <span>${langLabel(a)}</span>
-                            ${state.selectedAudio === a ? '<span>✓</span>' : ''}
+                            <span style="display:flex;align-items:center;gap:5px;">${statusBadge}${state.selectedAudio === a ? '<span>✓</span>' : ''}</span>
                         </button>
-                    `).join('')}
+                    `;
+                    }).join('')}
+                    ${state.inventoryScanning ? '<div style="display:flex;align-items:center;justify-content:center;gap:6px;padding: 8px 10px; font-size: 10px; color: var(--accent); opacity: 0.9;"><span class="opt-spinner"></span><span>Buscando mais dublagens...</span></div>' : ''}
                 </div>
             `;
         }
@@ -4007,6 +4177,7 @@
                 tab,
                 Boolean(state.inventoryScanning),
                 state.selectedSubtitleTrackId || '',
+                state.loadingSubtitleId || '',
                 tab === 'style' ? subConfig : null,
                 sortedLanguages.map(l => [l, groups[l].map(t => [t.id, t.title || '', t.language || '', t.kind || '', Boolean(t.ready), Boolean(t.primary)])])
             ]);
@@ -4040,14 +4211,19 @@
                                 ? `Externa #${langIdx + 1}`
                                 : (st.kind === 'sidecar' ? `Arquivo #${langIdx + 1}` : `Faixa #${langIdx + 1}`);
                             const rawLabel = st.title ? st.title : fallbackTitle;
-                            const kindBadge = st.kind === 'external' ? 'EXT' : (st.kind === 'sidecar' ? 'ARQ' : 'MKV');
-                            const readyBadge = st.ready ? '<span class="sub-badge ready" title="Pronta no cache local">⚡</span>' : '';
+                            const isAI = String(st.id || '').startsWith('translated-');
+                            const isSubLoading = state.loadingSubtitleId === st.id;
+                            const kindBadge = isAI ? 'IA' : (st.kind === 'external' ? 'EXT' : (st.kind === 'sidecar' ? 'ARQ' : 'MKV'));
+                            const kindClass = isAI ? 'sub-badge ai' : 'sub-badge';
+                            const readyBadge = isSubLoading
+                                ? '<span class="opt-spinner" title="Carregando legenda..."></span>'
+                                : (st.ready ? '<span class="sub-badge ready" title="Pronta no cache local">⚡</span>' : '');
                             const forcedBadge = isForcedSubtitleTrack(st) ? '<span class="sub-badge" title="Apenas placas e textos na tela">PLACAS</span>' : '';
                             const activeMark = state.selectedSubtitleTrackId === st.id ? '<span>✓</span>' : '';
                             tracksHtml += `
                                 <button type="button" class="popover-item ${state.selectedSubtitleTrackId === st.id ? 'active' : ''}" data-sub-track-id="${escapeHtml(st.id)}" style="padding-left: 12px;">
                                     <span class="truncate" title="${escapeHtml(rawLabel)}">${escapeHtml(rawLabel)}</span>
-                                    ${readyBadge}${forcedBadge}<span class="sub-badge">${kindBadge}</span>${activeMark}
+                                    ${readyBadge}${forcedBadge}<span class="${kindClass}">${kindBadge}</span>${activeMark}
                                 </button>
                             `;
                         });
@@ -4180,6 +4356,12 @@
         async function selectQuality(q) {
             if (!q || state.selectedQuality === q) return;
             state.selectedQuality = q;
+            state.switchingQuality = q;
+            if (dom.video && !dom.video.paused) {
+                state.wasPlayingBeforeSwitch = true;
+                try { dom.video.pause(); } catch (e) {}
+            }
+            setMediaSwitchLoading(true, `Carregando qualidade ${q}...`);
             closeAllPopovers();
             renderQualityMenu();
             await beginSeamlessMediaSwitch();
@@ -4188,17 +4370,28 @@
         async function selectAudio(lang) {
             if (!lang || state.selectedAudio === lang) return;
             state.selectedAudio = lang;
+            state.switchingAudio = lang;
             closeAllPopovers();
             renderAudioMenu();
             if (state.hls && Array.isArray(state.hls.audioTracks) && state.hls.audioTracks.length > 1) {
                 const idx = state.hls.audioTracks.findIndex(t => t.lang === lang);
                 if (idx >= 0) {
                     state.hls.audioTrack = idx;
+                    state.switchingAudio = '';
+                    renderAudioMenu();
                     return;
                 }
             }
             if (state.manifest?.windowOnDemand) {
+                if (dom.video && !dom.video.paused) {
+                    state.wasPlayingBeforeSwitch = true;
+                    try { dom.video.pause(); } catch (e) {}
+                }
+                setMediaSwitchLoading(true, `Carregando áudio ${langLabel(lang)}...`);
                 await beginSeamlessMediaSwitch();
+            } else {
+                state.switchingAudio = '';
+                renderAudioMenu();
             }
         }
 
@@ -4264,6 +4457,15 @@
             const wasSwitching = Boolean(state.switchingMedia);
             const liveEpisodeTime = wasSwitching ? getEpisodeTime() : NaN;
             state.switchingMedia = false;
+            state.switchingQuality = '';
+            state.switchingAudio = '';
+            if (!state.loadingSubtitleId) setMediaSwitchLoading(false);
+            if (state.wasPlayingBeforeSwitch) {
+                state.wasPlayingBeforeSwitch = false;
+                if (dom.video && dom.video.paused) dom.video.play().catch(() => {});
+            }
+            renderQualityMenu();
+            renderAudioMenu();
             if (!state.hasResumed && state.initialResumeTime > 2 &&
                 (Math.abs(timelineOrigin - state.initialResumeTime) <= 8 ||
                  (Number.isFinite(cachedEnd) && cachedEnd > state.initialResumeTime && timelineOrigin <= state.initialResumeTime))) {
@@ -4394,8 +4596,10 @@
                     }
                     state.videoReadyForStartup = true;
                     if (state.initialPlaybackStarted) {
-                        if (!(state.wpLocked && state.wpPhase === 'stabilizing')) {
+                        if (!state.wpLocked && !isWatchPartySyncHold() && !(window.parent && window.parent !== window && window.parent.AniriumWatchParty?.getActiveCode?.())) {
                             dom.video.play().catch(() => {});
+                        } else if (window.parent && window.parent !== window) {
+                            try { window.parent.postMessage({ type: 'anirium:player:ready' }, '*'); } catch {}
                         }
                     } else {
                         releaseStartupGateIfReady('video_ready');
@@ -4426,7 +4630,11 @@
                 }
                 state.videoReadyForStartup = true;
                 if (state.initialPlaybackStarted) {
-                    dom.video.play().catch(() => {});
+                    if (!state.wpLocked && !isWatchPartySyncHold() && !(window.parent && window.parent !== window && window.parent.AniriumWatchParty?.getActiveCode?.())) {
+                        dom.video.play().catch(() => {});
+                    } else if (window.parent && window.parent !== window) {
+                        try { window.parent.postMessage({ type: 'anirium:player:ready' }, '*'); } catch {}
+                    }
                 } else {
                     releaseStartupGateIfReady('video_ready');
                 }
@@ -4543,12 +4751,18 @@
                 const bestPorTrack = prefTracks.length > 0 ? selectBestSubtitleTrack(prefTracks) : null;
                 const currentTrack = state.subtitleTracks.find(t => t.id === state.selectedSubtitleTrackId);
                 const currentIsPt = Boolean(currentTrack && canonicalSubLang(currentTrack.language) === prefLang);
+                const expectedTrackKey = state.playbackTicket && state.selectedSubtitleTrackId
+                    ? `${state.playbackTicket}:${state.selectedSubtitleTrackId}`
+                    : '';
+                const selectedNotYetRequested = Boolean(expectedTrackKey && state.loadedSubtitleTrackKey !== expectedTrackKey && state.parsedSubtitleCues.length === 0 && !isFetchingSubtitle);
                 if (!state.selectedSubtitleTrackId || (!activeTrackExists && state.parsedSubtitleCues.length === 0 && !isFetchingSubtitle)) {
                     const best = bestPorTrack || selectBestSubtitleTrack(state.subtitleTracks);
                     if (best) {
                         state.selectedSubtitleTrackId = best.id;
                         fetchSubtitleTrack(best.id, false);
                     }
+                } else if (selectedNotYetRequested) {
+                    fetchSubtitleTrack(state.selectedSubtitleTrackId, false);
                 } else if (!state.userPickedSubtitle && bestPorTrack && bestPorTrack.id !== state.selectedSubtitleTrackId) {
                     const currentReady = Boolean(currentTrack && currentTrack.ready);
                     const currentPrimary = Boolean(currentTrack && currentTrack.primary);
@@ -4595,14 +4809,21 @@
                     ? readyVariant.playlistUrl.replace(/\/master\.m3u8$/, '/continuous-master.m3u8')
                     : readyVariant.playlistUrl);
                 const tlStart = Number.isFinite(Number(readyVariant.timelineStart)) ? Number(readyVariant.timelineStart) : 0;
-                attachWindowStream({
-                    playlistUrl: readyVariant.playlistUrl,
-                    continuousPlaylistUrl: targetPlaylist,
-                    timelineStart: tlStart,
-                    start: tlStart,
-                    quality: readyVariant.quality || state.selectedQuality
-                });
-                return;
+                const desiredPos = (!state.hasResumed && state.initialResumeTime > 2) ? state.initialResumeTime : 0;
+                const cachedEnd = Number(state.serverCachedEnd || 0);
+                const variantCoversDesired = desiredPos <= 2
+                    ? tlStart <= 4
+                    : (tlStart <= desiredPos + 4 && (cachedEnd <= 0 || cachedEnd > desiredPos + 1 || Math.abs(tlStart - desiredPos) <= 8));
+                if (!m.windowOnDemand || variantCoversDesired) {
+                    attachWindowStream({
+                        playlistUrl: readyVariant.playlistUrl,
+                        continuousPlaylistUrl: targetPlaylist,
+                        timelineStart: tlStart,
+                        start: tlStart,
+                        quality: readyVariant.quality || state.selectedQuality
+                    });
+                    return;
+                }
             }
 
             // Se o stream já estiver reproduzindo e não houver solicitação forçada (ex: troca manual de qualidade/áudio),
@@ -4884,8 +5105,9 @@
                                 }
 
                                 const subCountChanged = p.subtitleTrackCount != null && Number(p.subtitleTrackCount) !== state.subtitleTracks.length;
+                                const audioCountChanged = Array.isArray(p.audioChoices) && p.audioChoices.length !== (Array.isArray(state.manifest?.audioChoices) ? state.manifest.audioChoices.length : 0);
                                 const needQuality = !state.selectedQuality && Array.isArray(p.qualities) && p.qualities.length > 0;
-                                if (needQuality) {
+                                if (needQuality || audioCountChanged) {
                                     wsSend({ action: 'get_manifest' });
                                 } else if (subCountChanged) {
                                     const nowMs = Date.now();
@@ -4942,13 +5164,32 @@
                             } else if (msg.event === 'subtitle_data') {
                                 if (!state.playbackTicket) return;
                                 if (msg.generation && state.playbackGeneration && Number(msg.generation) !== state.playbackGeneration) return;
+                                state.loadingSubtitleId = '';
+                                if (!state.switchingMedia) setMediaSwitchLoading(false);
+                                if (state.wasPlayingBeforeSubLoad) {
+                                    state.wasPlayingBeforeSubLoad = false;
+                                    if (dom.video && dom.video.paused) dom.video.play().catch(() => {});
+                                }
+                                renderSubMenu();
                                 handleWSSubtitleData(payload);
                             } else if (msg.event === 'subtitle_pending') {
                                 if (!state.playbackTicket) return;
                                 console.info('[PlayerPro WS] Extraindo bloco de legenda...', payload?.trackId, payload?.blockStart);
+                                if (payload?.trackId) {
+                                    state.loadingSubtitleId = payload.trackId;
+                                    setMediaSwitchLoading(true, (payload?.translating || String(payload.trackId).startsWith('translated-')) ? 'Traduzindo legenda...' : 'Carregando legenda...');
+                                    renderSubMenu();
+                                }
                                 updateStartupStagesUI({ subtitleProgress: Math.max(state.subtitleProgress || 0, 75) });
                             } else if (msg.event === 'subtitle_error') {
                                 if (!state.playbackTicket) return;
+                                state.loadingSubtitleId = '';
+                                if (!state.switchingMedia) setMediaSwitchLoading(false);
+                                if (state.wasPlayingBeforeSubLoad) {
+                                    state.wasPlayingBeforeSubLoad = false;
+                                    if (dom.video && dom.video.paused) dom.video.play().catch(() => {});
+                                }
+                                renderSubMenu();
                                 handleWSSubtitleError(payload);
                             } else if (msg.event === 'subtitle_ready') {
                                 if (!state.playbackTicket) return;
@@ -5132,8 +5373,9 @@
                 state.sourcesCount = Number(prepData.sources || 0);
                 updateStartupStagesUI({
                     streamsDone: true,
+                    discoveryComplete: Boolean(prepData.reusedSession && prepData.status === 'ready'),
                     totalSources: state.sourcesCount,
-                    subtitleProgress: Math.max(state.subtitleProgress || 0, 20)
+                    subtitleProgress: Math.max(state.subtitleProgress || 0, prepData.reusedSession ? 60 : 20)
                 });
 
                 dom.badgeStatus.innerText = '● SWARM CONECTADO';
@@ -5311,8 +5553,6 @@
             document.body.classList.toggle('wp-room-playing', Boolean(state.wpLocked && state.wpPhase === 'playing'));
             if (isWatchPartySyncHold() && dom.video && !dom.video.paused) {
                 dom.video.pause();
-            } else if (state.wpLocked && state.wpPhase === 'playing') {
-                ensureWatchPartyAutoplay();
             }
         }
         applyWatchPartyRoomMode();
@@ -5334,8 +5574,6 @@
                         state.wpLocked = parentLocked;
                         state.wpPhase = parentPhase;
                         applyWatchPartyRoomMode();
-                    } else if (state.wpLocked && state.wpPhase === 'playing' && dom.video && dom.video.paused) {
-                        ensureWatchPartyAutoplay();
                     }
                     if (isWatchPartySyncHold() && Date.now() - wpLastBufferPostAt >= 2000) {
                         wpLastBufferPostAt = Date.now();
@@ -5369,14 +5607,33 @@
                 const isSyncHold = state.wpPhase === 'stabilizing' || state.wpPhase === 'overtime';
                 const targetPos = Number(msg.positionSeconds ?? 0);
                 state.wpSuppressLeaderControlUntil = Date.now() + 900;
-                if (Number.isFinite(targetPos) && Math.abs((dom.video.currentTime || 0) - targetPos) > 1.2) {
-                    try { dom.video.currentTime = targetPos; } catch {}
+                const currentEpPos = typeof getEpisodeTime === 'function' ? (getEpisodeTime() || 0) : (dom.video.currentTime || 0);
+                const drift = targetPos - currentEpPos;
+                if (Number.isFinite(targetPos) && Math.abs(drift) > 0.45) {
+                    const offset = currentEpPos - (dom.video.currentTime || 0);
+                    try {
+                        dom.video.playbackRate = 1.0;
+                        dom.video.currentTime = Math.max(0, targetPos - offset);
+                    } catch {}
+                } else if (Number.isFinite(targetPos) && !isSyncHold && (msg.status === 'playing' || msg.isPlaying === true) && Math.abs(drift) > 0.15) {
+                    try {
+                        dom.video.playbackRate = drift > 0 ? 1.06 : 0.94;
+                        clearTimeout(state.wpRateResetTimer);
+                        state.wpRateResetTimer = setTimeout(() => {
+                            try { if (dom.video) dom.video.playbackRate = 1.0; } catch {}
+                        }, 1500);
+                    } catch {}
+                } else if (dom.video.playbackRate !== 1.0) {
+                    try { dom.video.playbackRate = 1.0; } catch {}
                 }
+                state.wpDesiredPlaying = !isSyncHold && (msg.status === 'playing' || msg.isPlaying === true);
                 if (isSyncHold || msg.status === 'paused' || msg.isPlaying === false) {
                     if (!dom.video.paused) {
                         dom.video.pause();
                     }
-                } else if ((msg.status === 'playing' || msg.isPlaying === true) && !isSyncHold && dom.video.paused) {
+                } else if (state.wpDesiredPlaying && dom.video.paused) {
+                    state.initialPlaybackStarted = true;
+                    if (dom.centralOverlay) dom.centralOverlay.style.display = 'none';
                     ensureWatchPartyAutoplay();
                 }
                 return;
@@ -5388,9 +5645,6 @@
                 if ((state.wpPhase === 'stabilizing' || state.wpPhase === 'overtime') && dom.video && !dom.video.paused) {
                     state.wpSuppressLeaderControlUntil = Date.now() + 900;
                     dom.video.pause();
-                } else if (state.wpPhase === 'playing' && dom.video && dom.video.paused) {
-                    state.wpSuppressLeaderControlUntil = Date.now() + 900;
-                    ensureWatchPartyAutoplay();
                 }
             } else if (msg.type === 'anirium:core:init-player') {
                 Object.assign(state, msg.payload || {});
@@ -5484,6 +5738,5 @@
         </div>
     </aside>
 
-    <script src="./watch-party.js" defer></script>
 </body>
 </html>

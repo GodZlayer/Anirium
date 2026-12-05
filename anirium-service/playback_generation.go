@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
+	"testing"
 	"time"
 )
 
 // Protected by swarmMu. Old workers may finish disk work but cannot publish
 // tracks or variants into a newer playback's manifest.
 var playbackGeneration uint64
+var currentEpisodeKey string
 var preparePlaybackMu sync.Mutex
 
 // Protected by preparePlaybackMu. Once shutdown starts, queued preparations
@@ -71,6 +74,7 @@ func playbackVariantID(generation uint64, quality string) string {
 func resetPlaybackLocked() uint64 {
 	stopAllSequentialDownloads()
 	currentCatalogIdentity = catalogPlaybackIdentity{}
+	currentEpisodeKey = ""
 	currentSkipMALID = 0
 	currentSkipEpisode = 0
 	retireAllParkedTimelinesLocked()
@@ -82,12 +86,19 @@ func resetPlaybackLocked() uint64 {
 		retiringPlaybacks[id] = job
 		go func() {
 			job.wait()
+			var storageRetained []string
+			if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+				storageRetained = globalEpisodeStorage.retainedMagnets()
+			}
 			swarmMu.Lock()
 			if retiringPlaybacks[id] == job {
 				delete(retiringPlaybacks, id)
 				retained := requiredCurrentPlaybackMagnetsLocked()
 				for _, other := range retiringPlaybacks {
 					retained = append(retained, other.magnets...)
+				}
+				if len(storageRetained) > 0 {
+					retained = append(retained, storageRetained...)
 				}
 				// Serialize dropping against guarded torrent opening and reset.
 				dropPlaybackTorrents(torrentClient, unretainedMagnets(job.magnets, retained))
@@ -102,6 +113,7 @@ func resetPlaybackLocked() uint64 {
 	playbackInputs = newProgressiveMediaInputCache(playbackContext)
 	playbackWorkers = &sync.WaitGroup{}
 	playbackGeneration++
+	resetTrackBufferCache(playbackGeneration)
 	sessionPreparationStarted = false
 	currentPlaybackSession = playbackSessionState{Generation: playbackGeneration, BufferSeconds: 30}
 	requestedVariants = map[string]bool{}
@@ -110,6 +122,7 @@ func resetPlaybackLocked() uint64 {
 	observedTransferCapacity = transferCapacity{}
 	activeLinks = nil
 	playbackMagnets = nil
+	cachedActiveTorrentSwarms = 0
 	probedStreams = map[string][]ffprobeStream{}
 	probedFormats = map[string]ffprobeOutput{}
 	probedSidecars = map[string][]string{}

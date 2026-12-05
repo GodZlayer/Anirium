@@ -16,13 +16,19 @@ import (
 const retentionSubsequentThreshold = 3
 
 type persistedSubtitleBlock struct {
-	TrackID  string  `json:"trackId"`
-	Language string  `json:"language"`
-	Title    string  `json:"title,omitempty"`
-	Start    float64 `json:"start"`
-	End      float64 `json:"end"`
-	Complete bool    `json:"complete,omitempty"`
-	VTT      string  `json:"vtt"`
+	TrackID        string  `json:"trackId"`
+	Language       string  `json:"language"`
+	Title          string  `json:"title,omitempty"`
+	Kind           string  `json:"kind,omitempty"`
+	SourceHash     string  `json:"sourceHash,omitempty"`
+	StreamIndex    int     `json:"streamIndex,omitempty"`
+	HasStreamIndex bool    `json:"hasStreamIndex,omitempty"`
+	FilePath       string  `json:"filePath,omitempty"`
+	ExternalURL    string  `json:"externalUrl,omitempty"`
+	Start          float64 `json:"start"`
+	End            float64 `json:"end"`
+	Complete       bool    `json:"complete,omitempty"`
+	VTT            string  `json:"vtt"`
 }
 
 type episodeRetentionEntry struct {
@@ -247,19 +253,58 @@ func dropRetainedHashes(hashes []string) {
 
 func episodeRetentionKeyFor(identity catalogPlaybackIdentity, season, episode int) string {
 	if id := strings.TrimSpace(identity.EpisodeID); id != "" {
-		return "ep:" + id
+		return "ep:" + strings.ToLower(id)
 	}
 	if wid := strings.TrimSpace(identity.WorkID); wid != "" {
-		return fmt.Sprintf("work:%s:s%de%d", wid, season, episode)
+		if season <= 0 {
+			season = 1
+		}
+		if episode <= 0 {
+			episode = 1
+		}
+		return fmt.Sprintf("work:%s:s%de%d", strings.ToLower(wid), season, episode)
+	}
+	return ""
+}
+
+func resolveEpisodeCacheKey(input PlaybackPrepareRequest) string {
+	season := input.Season
+	if season <= 0 {
+		season = 1
+	}
+	episode := input.Episode
+	if episode <= 0 {
+		episode = 1
+	}
+	if key := episodeRetentionKeyFor(input.CatalogIdentity, season, episode); key != "" {
+		return key
+	}
+	if id := strings.TrimSpace(input.EpisodeID); id != "" {
+		return "ep:" + strings.ToLower(id)
+	}
+	if wid := strings.TrimSpace(input.WorkID); wid != "" {
+		return fmt.Sprintf("work:%s:s%de%d", strings.ToLower(wid), season, episode)
+	}
+	if input.MALID > 0 {
+		return fmt.Sprintf("mal:%d:s%de%d", input.MALID, season, episode)
+	}
+	for _, candidate := range []string{input.Title, input.TitleRomaji, input.TitleEnglish} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return fmt.Sprintf("title:%s:s%de%d", slugifyFolderSegment(trimmed, 40), season, episode)
+		}
 	}
 	return ""
 }
 
 func currentEpisodeRetentionKey() string {
 	swarmMu.RLock()
+	epKey := currentEpisodeKey
 	id := currentCatalogIdentity
 	ep := requestedEpisode
 	swarmMu.RUnlock()
+	if strings.TrimSpace(epKey) != "" {
+		return epKey
+	}
 	return episodeRetentionKeyFor(id, ep.Season, ep.Episode)
 }
 
@@ -339,7 +384,7 @@ func (s *episodeRetentionStore) saveEpisodeSubtitle(episodeKey string, block per
 	if err := os.MkdirAll(subsDir, 0o700); err != nil {
 		return
 	}
-	keySum := sha1.Sum([]byte(fmt.Sprintf("%s|%.0f|%.0f|%t", block.TrackID, block.Start, block.End, block.Complete)))
+	keySum := sha1.Sum([]byte(fmt.Sprintf("%s|%.0f|%.0f|%t", stableSubtitleIdentityKey(block), block.Start, block.End, block.Complete)))
 	filePath := filepath.Join(subsDir, hex.EncodeToString(keySum[:12])+".json")
 	if raw, err := json.Marshal(block); err == nil {
 		_ = os.WriteFile(filePath, raw, 0o600)

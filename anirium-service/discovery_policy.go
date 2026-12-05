@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 )
 
@@ -37,16 +38,21 @@ func selectPriorityMagnets(magnets []string, limit int) []string {
 	}
 	selected := make([]string, 0, limit)
 	chosen := make(map[int]bool, limit)
-	if len(magnets) > 0 && limit > 0 {
-		selected = append(selected, magnets[0])
-		chosen[0] = true
+	for i := 0; i < len(magnets) && i < 2 && len(selected) < limit; i++ {
+		selected = append(selected, magnets[i])
+		chosen[i] = true
 	}
 	multiKeywords := []string{
 		"multisub", "multi-sub", "multi sub", "pt-br", "ptbr", "portugues",
 		"brazil", "por", "dual", "erai-raws", "subsplease", "amzn", "b-global",
 		"dkb", "asw", "netflix", "multi", "toonshub", "varyg", "judas", "ember", "crunchyroll",
 	}
-	for i := 1; i < len(magnets) && len(selected) < limit; i++ {
+	for i := 2; i < len(magnets) && len(selected) < limit; i++ {
+		if isDirectHTTPSMediaURL(magnets[i]) {
+			selected = append(selected, magnets[i])
+			chosen[i] = true
+			continue
+		}
 		name := ""
 		if u, err := url.Parse(magnets[i]); err == nil {
 			name = u.Query().Get("dn")
@@ -80,7 +86,7 @@ func selectPriorityMagnets(magnets []string, limit int) []string {
 }
 
 func waitInitialWindowReady(parent context.Context, generation uint64) {
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -103,7 +109,36 @@ func waitInitialWindowReady(parent context.Context, generation uint64) {
 // source finishes probing, allowing immediate playback without waiting for slower peers.
 func discoverPlaybackInventory(parent context.Context, magnets []string, generation uint64, onFirstReady ...func()) {
 	orderedMagnets := selectPriorityMagnets(magnets, len(magnets))
-	priorityMagnets := selectPriorityMagnets(orderedMagnets, 12)
+	if os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		orderedMagnets = globalMagnetBenchmarks.RankMagnets(orderedMagnets)
+	}
+	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
+		if epKey := currentEpisodeRetentionKey(); epKey != "" {
+			if preferred := globalEpisodeStorage.preferredMagnetsForEpisode(epKey); len(preferred) > 0 {
+				pinned := make([]string, 0, len(orderedMagnets))
+				seen := make(map[string]bool, len(orderedMagnets))
+				for _, mag := range preferred {
+					k := magnetStorageKey(mag)
+					if k != "" && !seen[k] {
+						seen[k] = true
+						pinned = append(pinned, mag)
+					}
+				}
+				for _, mag := range orderedMagnets {
+					k := magnetStorageKey(mag)
+					if k != "" && !seen[k] {
+						seen[k] = true
+						pinned = append(pinned, mag)
+					}
+				}
+				orderedMagnets = pinned
+			}
+		}
+	}
+	priorityMagnets := orderedMagnets
+	if len(priorityMagnets) > 12 {
+		priorityMagnets = priorityMagnets[:12]
+	}
 
 	prewarmNewlyDiscoveredSubtitles := func(src string) {
 		if os.Getenv("ANIRIUM_E2E_CHILD") == "1" {
@@ -185,7 +220,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 	probedFast := map[string]bool{}
 	var fastProbeWg sync.WaitGroup
 	fastLimit := 6
-	bgLimit := 1
+	bgLimit := 4
 	if os.Getenv("ANIRIUM_E2E_CHILD") == "1" {
 		fastLimit = 8
 		bgLimit = 8
@@ -237,7 +272,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 			fastProbeWg.Add(1)
 			go func(src string) {
 				defer fastProbeWg.Done()
-				if waitForWindow && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && firstReadyFired.Load() {
+				if os.Getenv("ANIRIUM_E2E_CHILD") != "1" && firstReadyFired.Load() {
 					waitInitialWindowReady(probeCtx, generation)
 				}
 				select {
@@ -246,16 +281,32 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 					return
 				}
 				defer func() { <-slots }()
-				if waitForWindow && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && firstReadyFired.Load() {
+				if os.Getenv("ANIRIUM_E2E_CHILD") != "1" && firstReadyFired.Load() {
 					waitInitialWindowReady(probeCtx, generation)
 				}
 
+				probeStarted := time.Now()
 				magnetCtx, cancelMagnet := context.WithTimeout(probeCtx, 20*time.Second)
 				probeMixFileContext(magnetCtx, src, generation)
 				cancelMagnet()
 				if !recordProbeOutcome(src) {
+					globalMagnetBenchmarks.RecordRead(src, time.Since(probeStarted), true)
 					return
 				}
+				globalMagnetBenchmarks.RecordTTFM(src, time.Since(probeStarted))
+				swarmMu.RLock()
+				if generation == playbackGeneration {
+					audioCount, subCount := 0, 0
+					for _, st := range probedStreams[src] {
+						if st.CodecType == "audio" {
+							audioCount++
+						} else if st.CodecType == "subtitle" {
+							subCount++
+						}
+					}
+					globalMagnetBenchmarks.RecordTrackRichness(src, audioCount, subCount)
+				}
+				swarmMu.RUnlock()
 				broadcastStartupTelemetry()
 				if !triggerReady() && firstReadyFired.Load() {
 					prewarmNewlyDiscoveredSubtitles(src)
