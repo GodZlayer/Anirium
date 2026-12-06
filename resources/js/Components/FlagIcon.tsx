@@ -2,7 +2,7 @@ import React from "react";
 import type { SupportedLanguage } from "../lib/designStrings";
 
 interface FlagIconProps {
-  code: SupportedLanguage;
+  code: SupportedLanguage | string;
   className?: string;
 }
 
@@ -82,7 +82,25 @@ export function FlagIcon({ code, className = "w-5 h-3.5" }: FlagIconProps) {
         </svg>
       );
 
-    default:
-      return null;
+    default: {
+      const parts = String(code || "").split(/[-_]/);
+      const badge = (parts[1] || parts[0] || "GL").slice(0, 2).toUpperCase();
+      return (
+        <svg viewBox="0 0 640 480" className={commonClass} aria-hidden="true">
+          <rect width="640" height="480" fill="#27272a" />
+          <text
+            x="320"
+            y="305"
+            textAnchor="middle"
+            fill="#f4f4f5"
+            fontFamily="monospace"
+            fontWeight="700"
+            fontSize="240"
+          >
+            {badge}
+          </text>
+        </svg>
+      );
+    }
   }
 }

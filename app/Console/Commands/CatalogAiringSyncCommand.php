@@ -3,6 +3,8 @@
 namespace App\Console\Commands;
 
 use App\Console\Concerns\LocksCatalogPipeline;
+use App\Events\CatalogReleasesUpdated;
+use App\Services\RealtimeEventStore;
 use App\Support\CatalogRevisionRecorder;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Console\Isolatable;
@@ -213,10 +215,42 @@ GQL;
 
         $indexUpdated = $this->updatePublishedIndexes($entries, $matchedWorkIds);
         app(CatalogRevisionRecorder::class)->recordBatch('catalog:sync-airing', $matchedWorkIds, 'upsert', 'work');
+        $this->invalidateReleaseCaches();
+        $this->broadcastReleasesUpdated(count($matchedWorkIds));
         $this->info(sprintf('Índices publicados atualizados (%d entradas).', $indexUpdated));
         $this->info('Sincronização concluída com sucesso.');
 
         return Command::SUCCESS;
+    }
+
+    private function invalidateReleaseCaches(): void
+    {
+        foreach (['safe', 'adult'] as $scope) {
+            Cache::forget("catalog:calendar:by_day:ssot:v3:{$scope}");
+            foreach (['pt-BR', 'en-US', 'es-ES', 'ja-JP', 'zh-CN', 'ru-RU', 'it-IT', 'fr-FR', 'de-DE', 'hi-IN'] as $locale) {
+                Cache::forget("catalog:home:hero:3latest:canonical:v4:{$scope}:{$locale}");
+            }
+        }
+    }
+
+    private function broadcastReleasesUpdated(int $updatedWorks): void
+    {
+        $syncedAt = now()->toISOString();
+
+        try {
+            event(new CatalogReleasesUpdated($syncedAt, $updatedWorks));
+        } catch (Throwable) {
+            // Non-blocking: WebSocket broadcast is best-effort
+        }
+
+        try {
+            app(RealtimeEventStore::class)->publish('global', 'catalog.releases.updated', [
+                'synced_at' => $syncedAt,
+                'updated_works' => $updatedWorks,
+            ]);
+        } catch (Throwable) {
+            // Non-blocking: legacy SSE fallback is best-effort
+        }
     }
 
     /**
@@ -861,9 +895,12 @@ GQL;
             }
         }
 
-        if ($resolvedLatest > 0) {
+        $maxScheduledEp = $scheduleEpisodes !== [] ? max(array_map('intval', array_keys($scheduleEpisodes))) : 0;
+        $targetMaxEp = max($resolvedLatest, $maxScheduledEp);
+
+        if ($targetMaxEp > 0) {
             $maxExisting = (int) (DB::table('catalog_episodes')->where('work_id', $workId)->max('number') ?? 0);
-            $capLatest = min($resolvedLatest, 2000);
+            $capLatest = min($targetMaxEp, 2000);
             if ($capLatest > $maxExisting) {
                 $seasonId = DB::table('catalog_seasons')
                     ->where('work_id', $workId)
@@ -874,8 +911,9 @@ GQL;
                 $episodeRows = [];
                 for ($epNum = $maxExisting + 1; $epNum <= $capLatest; $epNum++) {
                     $epId = (string) Str::uuid();
-                    $airDateUtc = isset($airedEpisodes[$epNum])
-                        ? gmdate('Y-m-d\TH:i:s.000\Z', (int) $airedEpisodes[$epNum])
+                    $epTs = $scheduleEpisodes[$epNum] ?? $airedEpisodes[$epNum] ?? null;
+                    $airDateUtc = $epTs !== null
+                        ? gmdate('Y-m-d\TH:i:s.000\Z', (int) $epTs)
                         : null;
 
                     $entityRows[] = [

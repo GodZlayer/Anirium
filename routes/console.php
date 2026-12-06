@@ -8,9 +8,9 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-// Grade semanal de animes e eventuais adiamentos (1x/dia de madrugada)
+// Grade semanal de animes e eventuais adiamentos (a cada 2 horas, no minuto 05)
 Schedule::command('catalog:sync-airing')
-    ->dailyAt('04:00')
+    ->cron('5 */2 * * *')
     ->withoutOverlapping(30)
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/catalog-airing-sync.log'));
@@ -29,10 +29,10 @@ Schedule::command('catalog:curate-universes')
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/catalog-curate-universes.log'));
 
-// Força-tarefa contínua de enriquecimento de literatura (capítulos, volumes e capas) com checkpoint retomável
+// Força-tarefa contínua de enriquecimento de literatura (capítulos, volumes e capas) com checkpoint retomável (no minuto 15)
 Schedule::command('catalog:enrich-literature --limit=2000')
-    ->hourly()
-    ->withoutOverlapping(55)
+    ->hourlyAt(15)
+    ->withoutOverlapping(50)
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/catalog-literature-enrich.log'));
 
@@ -43,9 +43,9 @@ Schedule::command('catalog:translate-synopses --limit=500')
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/catalog-translate-synopses.log'));
 
-// Exporta base SQLite pública enxuta (.sqlite.gz) após sincronização diária da grade
+// Exporta base SQLite pública enxuta (.sqlite.gz) após sincronização da grade (04:30)
 Schedule::command('catalog:export-public-db')
-    ->dailyAt('04:20')
+    ->dailyAt('04:30')
     ->withoutOverlapping(30)
     ->runInBackground()
     ->sendOutputTo(storage_path('logs/catalog-export-public-db.log'));

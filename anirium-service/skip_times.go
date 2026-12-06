@@ -22,9 +22,11 @@ type ffprobeChapter struct {
 }
 
 type SkipInterval struct {
-	Start  float64 `json:"start"`
-	End    float64 `json:"end"`
-	Source string  `json:"source"`
+	Start       float64 `json:"start"`
+	End         float64 `json:"end"`
+	Source      string  `json:"source"`
+	SceneActive bool    `json:"sceneActive,omitempty"`
+	Confidence  float64 `json:"confidence,omitempty"`
 }
 
 type SkipTimes struct {
@@ -135,15 +137,23 @@ type aniSkipResponse struct {
 			StartTime float64 `json:"startTime"`
 			EndTime   float64 `json:"endTime"`
 		} `json:"interval"`
-		SkipType string `json:"skipType"`
+		SkipType      string  `json:"skipType"`
+		EpisodeLength float64 `json:"episodeLength"`
 	} `json:"results"`
 }
 
 func fetchAniSkipTimes(ctx context.Context, malID, episode int) *SkipTimes {
+	return fetchAniSkipTimesWithDuration(ctx, malID, episode, 0)
+}
+
+func fetchAniSkipTimesWithDuration(ctx context.Context, malID, episode int, episodeLength float64) *SkipTimes {
 	if malID <= 0 || episode <= 0 {
 		return nil
 	}
 	url := fmt.Sprintf("%s/%d/%d?types=op&types=ed&types=mixed-op&types=mixed-ed", strings.TrimRight(aniSkipBaseURL, "/"), malID, episode)
+	if episodeLength > 60 {
+		url += fmt.Sprintf("&episodeLength=%.3f", episodeLength)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil
@@ -168,14 +178,23 @@ func fetchAniSkipTimes(ctx context.Context, malID, episode int) *SkipTimes {
 		if !validSkipInterval(start, end) {
 			continue
 		}
+		if episodeLength > 60 && r.EpisodeLength > 60 {
+			diff := r.EpisodeLength - episodeLength
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 2.5 {
+				continue
+			}
+		}
 		switch r.SkipType {
 		case "op", "mixed-op":
 			if out.OP == nil {
-				out.OP = &SkipInterval{Start: start, End: end, Source: "aniskip"}
+				out.OP = &SkipInterval{Start: start, End: end, Source: "aniskip", SceneActive: r.SkipType == "mixed-op", Confidence: 0.85}
 			}
 		case "ed", "mixed-ed":
 			if out.ED == nil {
-				out.ED = &SkipInterval{Start: start, End: end, Source: "aniskip"}
+				out.ED = &SkipInterval{Start: start, End: end, Source: "aniskip", SceneActive: r.SkipType == "mixed-ed", Confidence: 0.85}
 			}
 		}
 	}

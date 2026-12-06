@@ -13,6 +13,7 @@ use App\Support\CatalogPreferenceReconciliation;
 use App\Support\CatalogUserCompletion;
 use App\Support\EntityContextAliases;
 use App\Support\EntityFanTierEvaluator;
+use App\Support\PlaybackPreferenceProfile;
 use App\Support\RemoteAddonReference;
 use App\Support\ServiceSessionSnapshot;
 use Carbon\Carbon;
@@ -425,7 +426,28 @@ class TelemetryDeviceController extends Controller
                 $existingMeta = ($existing && ! empty($existing->metadata))
                     ? (json_decode($existing->metadata, true) ?: [])
                     : [];
-                $updateData['metadata'] = json_encode(array_merge($existingMeta, $raw['metadata']));
+                $incomingMeta = $raw['metadata'];
+                if (isset($incomingMeta['playback_profile']) && is_array($incomingMeta['playback_profile'])) {
+                    $authorizedIds = DB::table('user_addons')
+                        ->where('user_id', $user->id)
+                        ->where('enabled', true)
+                        ->pluck('addon_id')
+                        ->all();
+                    $sanitizedWorkProfile = PlaybackPreferenceProfile::sanitizeWorkProfile($incomingMeta['playback_profile'], $authorizedIds);
+                    $existingWorkProfile = is_array($existingMeta['playback_profile'] ?? null) ? $existingMeta['playback_profile'] : [];
+                    $incomingMeta['playback_profile'] = array_merge($existingWorkProfile, $sanitizedWorkProfile);
+
+                    $currentAccountProfile = PlaybackPreferenceProfile::forUser($user, $authorizedIds);
+                    $mergedAccountProfile = PlaybackPreferenceProfile::sanitizeAccountProfile(
+                        array_merge($currentAccountProfile, $sanitizedWorkProfile),
+                        $authorizedIds
+                    );
+                    DB::table('users')
+                        ->where('id', $user->id)
+                        ->update(['playback_profile' => json_encode($mergedAccountProfile), 'updated_at' => now()]);
+                    ServiceSessionSnapshot::forget((int) $user->id);
+                }
+                $updateData['metadata'] = json_encode(array_merge($existingMeta, $incomingMeta));
             }
 
             if ($existing) {
@@ -637,6 +659,83 @@ class TelemetryDeviceController extends Controller
         app(RealtimeEventStore::class)->publish('user:'.$user->id, 'account.updated', $accountPayload);
 
         return response()->json(array_merge(['status' => 'updated'], $accountPayload));
+    }
+
+    /**
+     * Salva preferências limpas de reprodução (idioma de áudio/legenda, modo complementar, qualidade)
+     * no perfil global da conta e opcionalmente na obra atual (Zero-Pirataria).
+     */
+    public function savePlaybackProfile(Request $request)
+    {
+        $user = Auth::user();
+        if (! $user) {
+            return response()->json(['error' => 'unauthorized'], 401);
+        }
+
+        $raw = $request->json()->all() ?: $request->all();
+        $authorizedIds = DB::table('user_addons')
+            ->where('user_id', $user->id)
+            ->where('enabled', true)
+            ->pluck('addon_id')
+            ->all();
+
+        $currentAccount = PlaybackPreferenceProfile::forUser($user, $authorizedIds);
+        $incomingAccount = PlaybackPreferenceProfile::sanitizeAccountProfile($raw, $authorizedIds);
+        $mergedAccount = PlaybackPreferenceProfile::sanitizeAccountProfile(
+            array_merge($currentAccount, $incomingAccount),
+            $authorizedIds
+        );
+
+        DB::table('users')
+            ->where('id', $user->id)
+            ->update([
+                'playback_profile' => json_encode($mergedAccount),
+                'updated_at' => now(),
+            ]);
+
+        $workProfile = null;
+        $workId = isset($raw['workId']) && is_string($raw['workId']) ? strtolower(trim($raw['workId'])) : '';
+        if ($workId !== '' && preg_match('/^[0-9a-f-]{36}$/i', $workId) === 1) {
+            $sanitizedWork = PlaybackPreferenceProfile::sanitizeWorkProfile($raw, $authorizedIds);
+            if ($sanitizedWork !== []) {
+                $existing = DB::table('user_entity_preferences')
+                    ->where('user_id', $user->id)
+                    ->where('target_type', 'work')
+                    ->where(function ($q) use ($workId): void {
+                        $q->where('target_id', $workId)->orWhere('entity_id', $workId);
+                    })
+                    ->first(['id', 'metadata']);
+
+                if ($existing) {
+                    $meta = ! empty($existing->metadata) ? (json_decode((string) $existing->metadata, true) ?: []) : [];
+                    $prevWork = is_array($meta['playback_profile'] ?? null) ? $meta['playback_profile'] : [];
+                    $meta['playback_profile'] = array_merge($prevWork, $sanitizedWork);
+                    DB::table('user_entity_preferences')
+                        ->where('id', $existing->id)
+                        ->update(['metadata' => json_encode($meta), 'last_interacted_at' => now(), 'updated_at' => now()]);
+                    $workProfile = $meta['playback_profile'];
+                } else {
+                    DB::table('user_entity_preferences')->insert([
+                        'user_id' => $user->id,
+                        'target_type' => 'work',
+                        'target_id' => $workId,
+                        'metadata' => json_encode(['playback_profile' => $sanitizedWork]),
+                        'last_interacted_at' => now(),
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                    $workProfile = $sanitizedWork;
+                }
+            }
+        }
+
+        ServiceSessionSnapshot::forget((int) $user->id);
+
+        return response()->json([
+            'status' => 'saved',
+            'accountPlaybackProfile' => $mergedAccount,
+            'workPlaybackProfile' => $workProfile,
+        ]);
     }
 
     /**

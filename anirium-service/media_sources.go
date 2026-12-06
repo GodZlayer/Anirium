@@ -13,19 +13,45 @@ import (
 
 type mediaSource struct {
 	Magnet, FilePath  string
+	DirectURL         string
+	AudioHint         string
 	FileBytes         int64 // Actual selected episode file, never provider-reported torrent size.
 	ExplicitSelection bool
 }
 
 var mediaSourceMu sync.RWMutex
 var mediaSources = map[string]mediaSource{}
+var sourceAudioHints = map[string]string{}
+
+func registerSourceAudioHints(hints map[string]string) {
+	if len(hints) == 0 {
+		return
+	}
+	mediaSourceMu.Lock()
+	for k, v := range hints {
+		if k != "" && v != "" {
+			sourceAudioHints[k] = v
+		}
+	}
+	mediaSourceMu.Unlock()
+}
+
+func lookupSourceAudioHint(key string) string {
+	mediaSourceMu.RLock()
+	hint := sourceAudioHints[key]
+	mediaSourceMu.RUnlock()
+	return hint
+}
 
 func resolveMediaSource(id string) mediaSource {
 	mediaSourceMu.RLock()
 	source, exists := mediaSources[id]
 	mediaSourceMu.RUnlock()
 	if !exists {
-		return mediaSource{Magnet: id}
+		if isDirectHTTPSMediaURL(id) {
+			return mediaSource{Magnet: id, DirectURL: id, AudioHint: lookupSourceAudioHint(id), ExplicitSelection: true}
+		}
+		return mediaSource{Magnet: id, AudioHint: lookupSourceAudioHint(id)}
 	}
 	return source
 }
@@ -55,7 +81,7 @@ func registerMediaSourceLocked(generation uint64, source mediaSource) string {
 	for id, existing := range mediaSources {
 		if strings.HasPrefix(id, prefix) {
 			count++
-			if existing.Magnet == source.Magnet && existing.FilePath == source.FilePath {
+			if existing.DirectURL == source.DirectURL && existing.Magnet == source.Magnet && existing.FilePath == source.FilePath {
 				return id
 			}
 		}
@@ -69,81 +95,119 @@ func expandMediaSources(ctx context.Context, magnets []string, generation uint64
 	swarmMu.RLock()
 	client := torrentClient
 	swarmMu.RUnlock()
-	if client == nil {
-		return nil
-	}
 	perTorrent := make([][]mediaSource, len(magnets))
 	var mu sync.Mutex
-	probeSources(ctx, magnets, func(magnet string) {
-		t, err := addPlaybackTorrent(ctx, client, magnet)
-		if err != nil {
-			return
-		}
-		select {
-		case <-t.GotInfo():
-		case <-ctx.Done():
-			return
-		case <-time.After(25 * time.Second):
-			return
-		}
-		matches := matchingTorrentVideos(ctx, t.Files())
-		explicit := false
-		if uri, parseErr := url.Parse(magnet); parseErr == nil && uri.Query().Has("so") {
-			explicit = true
-			matches = nil
-			index, indexErr := strconv.Atoi(uri.Query().Get("so"))
-			if indexErr == nil && index >= 0 && index < len(t.Files()) {
-				file := t.Files()[index]
-				lower := strings.ToLower(file.DisplayPath())
-				if strings.HasSuffix(lower, ".mkv") || strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".webm") || strings.HasSuffix(lower, ".avi") {
-					matches = []*torrent.File{file}
-				}
+	var torrentMagnets []string
+	for index, raw := range magnets {
+		if isDirectHTTPSMediaURL(raw) {
+			src := mediaSource{
+				Magnet:            raw,
+				DirectURL:         raw,
+				AudioHint:         lookupSourceAudioHint(raw),
+				ExplicitSelection: true,
 			}
-		}
-		mu.Lock()
-		var matched []mediaSource
-		for index, value := range magnets {
-			if value == magnet {
-				for _, file := range matches {
-					src := mediaSource{Magnet: magnet, FilePath: file.DisplayPath(), FileBytes: file.Length(), ExplicitSelection: explicit}
-					perTorrent[index] = append(perTorrent[index], src)
-					matched = append(matched, src)
-				}
-				break
-			}
-		}
-		mu.Unlock()
-		if len(onSource) > 0 && onSource[0] != nil && len(matched) > 0 {
-			var newIDs []string
-			prefix := fmt.Sprintf("media-%d-", generation)
-			swarmMu.Lock()
-			if generation == playbackGeneration && playbackContext.Err() == nil {
-				mediaSourceMu.Lock()
-				for _, src := range matched {
-					id := registerMediaSourceLocked(generation, src)
-					newIDs = append(newIDs, id)
+			perTorrent[index] = []mediaSource{src}
+			if len(onSource) > 0 && onSource[0] != nil && ctx.Err() == nil {
+				var newID string
+				prefix := fmt.Sprintf("media-%d-", generation)
+				swarmMu.Lock()
+				if generation == playbackGeneration && playbackContext.Err() == nil {
+					mediaSourceMu.Lock()
+					newID = registerMediaSourceLocked(generation, src)
 					filtered := make([]string, 0, len(activeLinks)+1)
 					for _, link := range activeLinks {
 						if strings.HasPrefix(link, prefix) {
 							filtered = append(filtered, link)
 						}
 					}
-					if !containsString(filtered, id) {
-						filtered = append(filtered, id)
+					if !containsString(filtered, newID) {
+						filtered = append(filtered, newID)
 					}
 					activeLinks = filtered
+					mediaSourceMu.Unlock()
 				}
-				mediaSourceMu.Unlock()
+				swarmMu.Unlock()
+				if newID != "" {
+					onSource[0](newID)
+				}
 			}
-			swarmMu.Unlock()
-			for _, id := range newIDs {
-				if ctx.Err() != nil {
+			continue
+		}
+		torrentMagnets = append(torrentMagnets, raw)
+	}
+	if client != nil && len(torrentMagnets) > 0 {
+		probeSources(ctx, torrentMagnets, func(magnet string) {
+			t, err := addPlaybackTorrent(ctx, client, magnet)
+			if err != nil {
+				return
+			}
+			select {
+			case <-t.GotInfo():
+			case <-ctx.Done():
+				return
+			case <-time.After(25 * time.Second):
+				return
+			}
+			matches := matchingTorrentVideos(ctx, t.Files())
+			explicit := false
+			if uri, parseErr := url.Parse(magnet); parseErr == nil && uri.Query().Has("so") {
+				explicit = true
+				matches = nil
+				index, indexErr := strconv.Atoi(uri.Query().Get("so"))
+				if indexErr == nil && index >= 0 && index < len(t.Files()) {
+					file := t.Files()[index]
+					lower := strings.ToLower(file.DisplayPath())
+					if strings.HasSuffix(lower, ".mkv") || strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".webm") || strings.HasSuffix(lower, ".avi") {
+						matches = []*torrent.File{file}
+					}
+				}
+			}
+			audioHint := lookupSourceAudioHint(magnet)
+			mu.Lock()
+			var matched []mediaSource
+			for index, value := range magnets {
+				if value == magnet {
+					for _, file := range matches {
+						src := mediaSource{Magnet: magnet, FilePath: file.DisplayPath(), FileBytes: file.Length(), AudioHint: audioHint, ExplicitSelection: explicit}
+						perTorrent[index] = append(perTorrent[index], src)
+						matched = append(matched, src)
+					}
 					break
 				}
-				onSource[0](id)
 			}
-		}
-	})
+			mu.Unlock()
+			if len(onSource) > 0 && onSource[0] != nil && len(matched) > 0 {
+				var newIDs []string
+				prefix := fmt.Sprintf("media-%d-", generation)
+				swarmMu.Lock()
+				if generation == playbackGeneration && playbackContext.Err() == nil {
+					mediaSourceMu.Lock()
+					for _, src := range matched {
+						id := registerMediaSourceLocked(generation, src)
+						newIDs = append(newIDs, id)
+						filtered := make([]string, 0, len(activeLinks)+1)
+						for _, link := range activeLinks {
+							if strings.HasPrefix(link, prefix) {
+								filtered = append(filtered, link)
+							}
+						}
+						if !containsString(filtered, id) {
+							filtered = append(filtered, id)
+						}
+						activeLinks = filtered
+					}
+					mediaSourceMu.Unlock()
+				}
+				swarmMu.Unlock()
+				for _, id := range newIDs {
+					if ctx.Err() != nil {
+						break
+					}
+					onSource[0](id)
+				}
+			}
+		})
+	}
 	swarmMu.Lock()
 	defer swarmMu.Unlock()
 	if (ctx.Err() != nil && ctx.Err() != context.DeadlineExceeded) || generation != playbackGeneration || playbackContext.Err() != nil {

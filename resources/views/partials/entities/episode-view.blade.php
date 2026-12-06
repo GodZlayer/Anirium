@@ -141,15 +141,6 @@
                     {{ $nextEp->number }} ›
                 </button>
             @endif
-            @if($isAniriumPlus && !$isManga && !empty($currentEpisode->id))
-                <button type="button"
-                        title="Criar Watch Party sincronizada via rede torrent P2P"
-                        onclick="window.AniriumWatchParty?.createRoom('{{ $currentEpisode->id }}')"
-                        class="px-2.5 py-1 rounded-lg bg-violet-600/90 hover:bg-violet-500 border border-violet-400/30 text-[11px] font-semibold text-white cursor-pointer flex items-center gap-1">
-                    <span>👥</span><span class="hidden sm:inline">Watch Party</span>
-                </button>
-            @endif
-
             <!-- INFO SOB DEMANDA (ARCO, OP/ED, EQUIPE) -->
             <button type="button"
                     title="Arco, OP/ED e equipe"

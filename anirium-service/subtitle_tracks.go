@@ -2,8 +2,8 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -23,9 +23,12 @@ type SubtitleTrack struct {
 	Kind        string `json:"kind,omitempty"`
 	Ready       bool   `json:"ready,omitempty"`
 	Primary     bool   `json:"primary,omitempty"`
+	Forced      bool   `json:"forced,omitempty"`
+	Default     bool   `json:"default,omitempty"`
 	StreamIndex int    `json:"-"`
 	Source      string `json:"-"`
 	FilePath    string `json:"-"`
+	CodecName   string `json:"-"`
 }
 
 // normalizeWebVTT accepts FFmpeg's identifier-free cues and preserves cue payloads.
@@ -174,12 +177,12 @@ func formatWebVTTMillis(ms int64) string {
 
 var (
 	brazilianSubtitlePattern = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:pt[-_]?br|br|brazil|brazilian|brasil|brasileir[oa])(?:$|[^a-z])`)
-	europeanPorSubPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:pt[-_]?pt|portugal|european|europe|iberian)(?:$|[^a-z])`)
-	latamSpaSubPattern     = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:es[-_]?419|latam|latin|latino|america)(?:$|[^a-z])`)
-	europeanSpaSubPattern  = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:es[-_]?es|spain|espanha|european|europe|castilian)(?:$|[^a-z])`)
-	sdhSubtitlePattern     = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:sdh|cc|closed[-_ ]captions?)(?:$|[^a-z])`)
-	forcedSubtitlePattern  = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:forced|signs?|songs?|placas)(?:$|[^a-z])`)
-	sidecarLanguageToken   = regexp.MustCompile(`(?i)(?:^|[ ._\[(-])(pt-br|por|pob|pt|eng|en|spa|es|jpn|ja|fra|fre|fr|deu|ger|de|ita|it|rus|ru|kor|ko|zho|chi|zh|ara|ar|hin|hi|tur|tr|nld|dut|nl|pol|pl|ukr|uk|tha|th|vie|vi|ind|id)(?:[ ._\])\-]|$)`)
+	europeanPorSubPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:pt[-_]?pt|portugal|european|europe|iberian)(?:$|[^a-z])`)
+	latamSpaSubPattern       = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:es[-_]?419|latam|latin|latino|america)(?:$|[^a-z])`)
+	europeanSpaSubPattern    = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:es[-_]?es|spain|espanha|european|europe|castilian)(?:$|[^a-z])`)
+	sdhSubtitlePattern       = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:sdh|cc|closed[-_ ]captions?)(?:$|[^a-z])`)
+	forcedSubtitlePattern    = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:forced|signs?|songs?|placas)(?:$|[^a-z])`)
+	sidecarLanguageToken     = regexp.MustCompile(`(?i)(?:^|[ ._\[(-])(pt-br|por|pob|pt|eng|en|spa|es|jpn|ja|fra|fre|fr|deu|ger|de|ita|it|rus|ru|kor|ko|zho|chi|zh|ara|ar|hin|hi|tur|tr|nld|dut|nl|pol|pl|ukr|uk|tha|th|vie|vi|ind|id)(?:[ ._\])\-]|$)`)
 )
 
 // Never expose another episode's subtitles from a season batch. Unnumbered
@@ -267,7 +270,8 @@ func subtitleTracksLocked() []SubtitleTrack {
 			slot = stableSlot
 		}
 		for fileIndex, path := range probedSidecars[source] {
-			tracks = append(tracks, SubtitleTrack{ID: fmt.Sprintf("sidecar-%d-%d-%d", playbackGeneration, slot, fileIndex), Language: sidecarLanguage(path), Title: filepath.Base(path), Kind: "sidecar", StreamIndex: -1, Source: source, FilePath: path})
+			base := filepath.Base(path)
+			tracks = append(tracks, SubtitleTrack{ID: fmt.Sprintf("sidecar-%d-%d-%d", playbackGeneration, slot, fileIndex), Language: sidecarLanguage(path), Title: base, Kind: "sidecar", Forced: isForcedSubtitleTitle(base), StreamIndex: -1, Source: source, FilePath: path})
 		}
 		for _, stream := range probedStreams[source] {
 			if stream.CodecType != "subtitle" {
@@ -283,7 +287,8 @@ func subtitleTracksLocked() []SubtitleTrack {
 			if language == "" {
 				language = "und"
 			}
-			tracks = append(tracks, SubtitleTrack{ID: fmt.Sprintf("subtitle-%d-%d-%d", playbackGeneration, slot, stream.Index), Language: language, Title: stream.Tags.Title, Kind: "embedded", StreamIndex: stream.Index, Source: source})
+			forced := stream.Disposition.Forced != 0 || isForcedSubtitleTitle(stream.Tags.Title)
+			tracks = append(tracks, SubtitleTrack{ID: fmt.Sprintf("subtitle-%d-%d-%d", playbackGeneration, slot, stream.Index), Language: language, Title: stream.Tags.Title, Kind: "embedded", Forced: forced, Default: stream.Disposition.Default != 0, StreamIndex: stream.Index, Source: source, CodecName: stream.CodecName})
 		}
 	}
 	weights := make(map[string]int64)
@@ -350,7 +355,7 @@ func manifestSubtitleVariantParts(track SubtitleTrack) (lang, region, flavor str
 		}
 	}
 	flavor = "full"
-	if isForcedSubtitleTitle(title) {
+	if track.Forced || isForcedSubtitleTitle(title) {
 		flavor = "forced"
 	} else if isSDHSubtitleTitle(title) {
 		flavor = "sdh"
@@ -366,6 +371,110 @@ func manifestSubtitleVariantKey(track SubtitleTrack) string {
 // Caller holds swarmMu. Enriches subtitle tracks with safe readiness/primary flags
 // for Player Pro without mutating identity or exposing private torrent sources,
 // and deduplicates secondary torrents against the active primary source.
+var (
+	currentSiteLanguages []SiteLanguageSpec // protected by swarmMu
+	currentActiveLocale  string             // protected by swarmMu
+)
+
+func effectiveSiteLanguagesLocked() []SiteLanguageSpec {
+	if len(currentSiteLanguages) > 0 {
+		return append([]SiteLanguageSpec(nil), currentSiteLanguages...)
+	}
+	return []SiteLanguageSpec{
+		{Code: "pt-BR", Label: "PT-BR", TranslatedTitle: "Português (Traduzida)"},
+		{Code: "en-US", Label: "EN-US", TranslatedTitle: "English (Translated)"},
+		{Code: "ja-JP", Label: "JA-JP", TranslatedTitle: "日本語 (翻訳)"},
+		{Code: "es-ES", Label: "ES-ES", TranslatedTitle: "Español (Traducida)"},
+		{Code: "fr-FR", Label: "FR-FR", TranslatedTitle: "Français (Traduite)"},
+		{Code: "de-DE", Label: "DE-DE", TranslatedTitle: "Deutsch (Übersetzt)"},
+	}
+}
+
+func selectBestTranslationBaseTrack(tracks []SubtitleTrack) *SubtitleTrack {
+	var best *SubtitleTrack
+	bestScore := -1
+	for i := range tracks {
+		t := &tracks[i]
+		if strings.HasPrefix(t.ID, "translated-") {
+			continue
+		}
+		lang := canonicalLanguage(t.Language)
+		forced := isForcedSubtitleTitle(t.Title)
+		score := 0
+		if forced {
+			score = 10
+		} else {
+			switch lang {
+			case "eng":
+				score = 100
+			case "spa", "por", "fra", "deu", "ita", "nld", "pol", "ron", "swe", "dan", "nor", "fin", "ces", "hun", "tur":
+				score = 80
+			case "jpn", "zho", "kor", "rus", "ukr", "ara", "hin", "tha", "vie", "ind":
+				score = 60
+			default:
+				if lang != "" && lang != "und" {
+					score = 55
+				} else {
+					score = 40
+				}
+			}
+		}
+		if t.Ready {
+			score += 5
+		}
+		if t.Primary {
+			score += 3
+		}
+		if score > bestScore {
+			bestScore = score
+			best = t
+		}
+	}
+	return best
+}
+
+func appendSiteTranslatedSubtitlesLocked(result []SubtitleTrack) []SubtitleTrack {
+	if len(result) == 0 {
+		return result
+	}
+	presentFullLangs := make(map[string]bool, len(result))
+	for i := range result {
+		if isForcedSubtitleTitle(result[i].Title) {
+			continue
+		}
+		lang := canonicalLanguage(result[i].Language)
+		if lang != "" && lang != "und" {
+			presentFullLangs[lang] = true
+		}
+	}
+	base := selectBestTranslationBaseTrack(result)
+	if base == nil {
+		return result
+	}
+	seenTarget := make(map[string]bool)
+	for _, spec := range effectiveSiteLanguagesLocked() {
+		canon := canonicalLanguage(spec.Code)
+		if canon == "" || canon == "und" || presentFullLangs[canon] || seenTarget[canon] {
+			continue
+		}
+		seenTarget[canon] = true
+		title := strings.TrimSpace(spec.TranslatedTitle)
+		if title == "" {
+			label := strings.TrimSpace(spec.Label)
+			if label == "" {
+				label = strings.ToUpper(spec.Code)
+			}
+			title = label + " (Auto)"
+		}
+		translated := *base
+		translated.ID = "translated-" + spec.Code + ":" + base.ID
+		translated.Language = canon
+		translated.Title = title
+		result = append(result, translated)
+	}
+	return result
+}
+
 func manifestSubtitleTracksLocked() []SubtitleTrack {
 	tracks := subtitleTracksLocked()
 	if playbackInputs == nil {
@@ -433,7 +542,7 @@ func manifestSubtitleTracksLocked() []SubtitleTrack {
 		if primaryVariants[key] {
 			continue
 		}
-		if (flavor == "forced" || flavor == "sdh") && (primaryFullLangs[lang] || (flavor == "forced" && primaryForcedLangs[lang])) {
+		if (flavor == "sdh" && primaryFullLangs[lang]) || (flavor == "forced" && primaryForcedLangs[lang]) {
 			continue
 		}
 		if primaryFullLangs[lang] && region == "default" {
@@ -454,99 +563,72 @@ func manifestSubtitleTracksLocked() []SubtitleTrack {
 	result = append(result, externalAndSidecar...)
 	result = append(result, secondaryTracks...)
 	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && len(result) > 0 {
-		presentLangs := make(map[string]bool, len(result))
-		var engBase *SubtitleTrack
-		for i := range result {
-			lang := canonicalLanguage(result[i].Language)
-			presentLangs[lang] = true
-			if engBase == nil && lang == "eng" {
-				engBase = &result[i]
-			}
-		}
-		base := engBase
-		if base == nil {
-			base = &result[0]
-		}
-		targetLangs := []struct {
-			code  string
-			title string
-		}{
-			{code: "por", title: "Português (Traduzida)"},
-			{code: "eng", title: "English (Translated)"},
-			{code: "spa", title: "Español (Traducida)"},
-			{code: "fra", title: "Français (Traduite)"},
-			{code: "deu", title: "Deutsch (Übersetzt)"},
-			{code: "ita", title: "Italiano (Tradotta)"},
-			{code: "jpn", title: "日本語 (翻訳)"},
-			{code: "rus", title: "Русский (Перевод)"},
-			{code: "kor", title: "한국어 (번역)"},
-			{code: "zho", title: "中文 (翻译)"},
-			{code: "ara", title: "العربية (مترجمة)"},
-		}
-		for _, target := range targetLangs {
-			if presentLangs[target.code] {
-				continue
-			}
-			translated := *base
-			translated.ID = "translated-" + target.code + ":" + base.ID
-			translated.Language = target.code
-			translated.Title = target.title
-			result = append(result, translated)
-		}
+		result = appendSiteTranslatedSubtitlesLocked(result)
 	}
 	return result
 }
 
+var knownCanonicalLanguages = map[string]string{
+	"pt": "por", "pt-br": "por", "por": "por", "pob": "por", "português": "por", "português (brasil)": "por",
+	"en": "eng", "eng": "eng", "english": "eng",
+	"es": "spa", "spa": "spa", "español": "spa", "spanish": "spa",
+	"ja": "jpn", "jpn": "jpn", "japanese": "jpn",
+	"fr": "fra", "fra": "fra", "fre": "fra",
+	"de": "deu", "deu": "deu", "ger": "deu",
+	"it": "ita", "ita": "ita",
+	"ru": "rus", "rus": "rus",
+	"ko": "kor", "kor": "kor",
+	"zh": "zho", "zho": "zho", "chi": "zho",
+	"ar": "ara", "ara": "ara",
+	"hi": "hin", "hin": "hin",
+	"tr": "tur", "tur": "tur",
+	"nl": "nld", "nld": "nld", "dut": "nld",
+	"pl": "pol", "pol": "pol",
+	"uk": "ukr", "ukr": "ukr",
+	"th": "tha", "tha": "tha",
+	"vi": "vie", "vie": "vie",
+	"id": "ind", "ind": "ind",
+	"cs": "ces", "ces": "ces", "cze": "ces",
+	"sv": "swe", "swe": "swe",
+	"da": "dan", "dan": "dan",
+	"fi": "fin", "fin": "fin",
+	"no": "nor", "nb": "nor", "nn": "nor", "nor": "nor", "nob": "nor", "nno": "nor",
+	"el": "ell", "ell": "ell", "gre": "ell",
+	"he": "heb", "iw": "heb", "heb": "heb",
+	"hu": "hun", "hun": "hun",
+	"ro": "ron", "ron": "ron", "rum": "ron",
+	"bg": "bul", "bul": "bul",
+	"hr": "hrv", "hrv": "hrv",
+	"sr": "srp", "srp": "srp",
+	"sk": "slk", "slk": "slk", "slo": "slk",
+	"sl": "slv", "slv": "slv",
+	"ca": "cat", "cat": "cat",
+	"ms": "msa", "msa": "msa", "may": "msa",
+	"tl": "fil", "fil": "fil", "tgl": "fil",
+	"fa": "fas", "fas": "fas", "per": "fas",
+	"bn": "ben", "ben": "ben",
+	"ta": "tam", "tam": "tam",
+	"te": "tel", "tel": "tel",
+	"et": "est", "est": "est",
+	"lv": "lav", "lav": "lav",
+	"lt": "lit", "lit": "lit",
+	"is": "isl", "isl": "isl", "ice": "isl",
+	"af": "afr", "afr": "afr",
+	"sw": "swa", "swa": "swa",
+}
+
 func canonicalLanguage(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
+	if mapped, ok := knownCanonicalLanguages[value]; ok {
+		return mapped
+	}
 	// Regional/script tags identify the same language for the playback menu.
 	// Only fold tags whose base is a known language; preserve unknown metadata.
 	if separator := strings.IndexAny(value, "-_"); separator > 0 {
 		base := value[:separator]
-		canonical := canonicalLanguage(base)
-		if canonical != base || base == "por" || base == "eng" || base == "spa" || base == "jpn" || base == "fra" || base == "deu" || base == "ita" || base == "rus" || base == "kor" || base == "zho" || base == "ara" || base == "hin" || base == "tur" || base == "nld" || base == "pol" || base == "ukr" || base == "tha" || base == "vie" || base == "ind" {
-			return canonical
+		if mapped, ok := knownCanonicalLanguages[base]; ok {
+			return mapped
 		}
-	}
-	switch value {
-	case "pt", "pt-br", "por", "pob", "português", "português (brasil)":
-		return "por"
-	case "en", "eng", "english":
-		return "eng"
-	case "es", "spa", "español", "spanish":
-		return "spa"
-	case "ja", "jpn", "japanese":
-		return "jpn"
-	case "fr", "fra", "fre":
-		return "fra"
-	case "de", "deu", "ger":
-		return "deu"
-	case "it", "ita":
-		return "ita"
-	case "ru", "rus":
-		return "rus"
-	case "ko", "kor":
-		return "kor"
-	case "zh", "zho", "chi":
-		return "zho"
-	case "ar", "ara":
-		return "ara"
-	case "hi", "hin":
-		return "hin"
-	case "tr", "tur":
-		return "tur"
-	case "nl", "nld", "dut":
-		return "nld"
-	case "pl", "pol":
-		return "pol"
-	case "uk", "ukr":
-		return "ukr"
-	case "th", "tha":
-		return "tha"
-	case "vi", "vie":
-		return "vie"
-	case "id", "ind":
-		return "ind"
 	}
 	return value
 }

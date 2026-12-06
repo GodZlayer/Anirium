@@ -1,4 +1,13 @@
-export type BundleCue = { start: number; end: number; text: string };
+export type BundleCue = {
+  start: number;
+  end: number;
+  text: string;
+  zone?: 'bottom' | 'top' | 'pos' | string;
+  role?: 'dialogue' | 'complementary' | string;
+  line?: number;
+  pos?: number;
+  align?: string;
+};
 export type BundlePart = { start: number; end: number; cues: BundleCue[]; failed?: boolean };
 export type BundleTrack = { id: string; language: string; title?: string; status: string; alignment: string; complete: boolean; embedded: boolean; parts: BundlePart[] };
 export type SubtitleBundleState = { epoch: number; revision: number; source: string; tracks: Record<string, BundleTrack>; history: Record<string, Record<string, BundleTrack>> };

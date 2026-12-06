@@ -253,9 +253,10 @@ class CatalogEnrichLiteratureCommand extends Command
             if ($coverUrl !== '') {
                 $existingImg = DB::table('catalog_work_assets')->where('work_id', $workId)->value('image_url');
                 if (! $existingImg) {
-                    DB::table('catalog_work_assets')->updateOrInsert(
-                        ['work_id' => $workId],
-                        ['image_url' => $coverUrl]
+                    DB::table('catalog_work_assets')->upsert(
+                        [['work_id' => $workId, 'image_url' => $coverUrl]],
+                        ['work_id'],
+                        ['image_url']
                     );
                     $enrichedCovers++;
                     $updatedIds[] = $workId;

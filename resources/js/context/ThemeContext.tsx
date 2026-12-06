@@ -70,6 +70,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     setLanguageState(lang);
     if (typeof window !== "undefined") {
       localStorage.setItem("anirium_lang", lang);
+      window.dispatchEvent(new CustomEvent("anirium:language-changed", { detail: { language: lang } }));
     }
   };
 

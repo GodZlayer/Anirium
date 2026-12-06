@@ -7,8 +7,9 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"sync"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -59,7 +60,10 @@ type wsClient struct {
 	activeSubtitleTrack string
 	boundGeneration     uint64
 	sessionID           string
+	seekSeq             atomic.Uint64
 }
+
+var wsTranslateSlots = make(chan struct{}, 6)
 
 func (c *wsClient) setSessionID(sessionID string) {
 	id := strings.TrimSpace(sessionID)
@@ -75,6 +79,22 @@ func (c *wsClient) currentSessionID() string {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	return c.sessionID
+}
+
+func (c *wsClient) touchSession(ticket string) {
+	t := strings.TrimSpace(ticket)
+	if t == "" {
+		t = c.getAuthorizedTicket()
+	}
+	if t != "" {
+		globalSessionManager.TouchByTicket(t)
+		return
+	}
+	if sid := c.currentSessionID(); sid != "" {
+		if slot, ok := globalSessionManager.Get(sid); ok && slot != nil {
+			slot.Touch()
+		}
+	}
 }
 
 func (c *wsClient) closeSend() {
@@ -180,22 +200,8 @@ func activeSwarmLinkCountLocked() int {
 	if os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
 		if !audioSelectionFrozen && len(playbackMagnets) > links {
 			links = len(playbackMagnets)
-		} else if torrentClient != nil && len(playbackMagnets) > links {
-			wanted := make(map[string]bool, len(playbackMagnets))
-			for _, magnet := range playbackMagnets {
-				if hash, valid := normalizedMagnetHash(magnet); valid {
-					wanted[hash] = true
-				}
-			}
-			active := 0
-			for _, item := range torrentClient.Torrents() {
-				if wanted[item.InfoHash().HexString()] {
-					active++
-				}
-			}
-			if active > links {
-				links = active
-			}
+		} else if len(playbackMagnets) > links && cachedActiveTorrentSwarms > links {
+			links = cachedActiveTorrentSwarms
 		}
 	}
 	return links
@@ -234,9 +240,9 @@ func (c *wsClient) readPump() {
 		c.conn.Close()
 	}()
 	c.conn.SetReadLimit(1 << 20)
-	_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	_ = c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	c.conn.SetPongHandler(func(string) error {
-		_ = c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		_ = c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		return nil
 	})
 
@@ -245,6 +251,7 @@ func (c *wsClient) readPump() {
 		if err != nil {
 			break
 		}
+		_ = c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var cmd map[string]interface{}
 		if err := json.Unmarshal(message, &cmd); err != nil {
 			continue
@@ -290,177 +297,73 @@ func (c *wsClient) handleCommand(cmd map[string]interface{}) {
 	case "ping":
 		c.sendEvent("pong", map[string]interface{}{"time": time.Now().Unix()})
 	case "get_manifest":
-		manifest := buildCurrentManifest()
-		c.sendEvent("manifest", manifest)
+		go func() {
+			manifest := buildCurrentManifest()
+			c.sendEvent("manifest", manifest)
+		}()
 	case "prepare":
 		go c.handleWSPrepare(cmd)
 	case "renew":
 		go c.handleWSRenew(cmd)
 	case "set_subtitle":
-		if ticket, _ := cmd["playbackTicket"].(string); ticket != "" && hasActivePlaybackGrant(ticket) {
+		ticket, _ := cmd["playbackTicket"].(string)
+		if ticket != "" && hasActivePlaybackGrant(ticket) {
 			c.setAuthorizedTicket(ticket)
 		}
+		c.touchSession(ticket)
 		trackID, _ := cmd["trackId"].(string)
 		if trackID == "off" {
 			trackID = ""
 		}
 		c.setActiveSubtitleTrack(trackID)
+	case "set_audio":
+		ticket, _ := cmd["playbackTicket"].(string)
+		if ticket != "" && hasActivePlaybackGrant(ticket) {
+			c.setAuthorizedTicket(ticket)
+		}
+		c.touchSession(ticket)
+		audio, _ := cmd["audio"].(string)
+		audio = canonicalLanguage(audio)
+		pos, hasPos := cmd["position"].(float64)
+		applied := false
+		swarmMu.Lock()
+		if audio != "" && len(selectedAudioCandidates) > 0 {
+			for _, cand := range selectedAudioCandidates {
+				if canonicalLanguage(cand.Language) == audio {
+					audio = cand.Language
+					applied = true
+					break
+				}
+			}
+		}
+		if applied && currentPlaybackSession.Generation == playbackGeneration && currentPlaybackSession.Revision > 0 {
+			currentPlaybackSession.Audio = audio
+			if hasPos && isFiniteWindowPosition(pos) && pos >= 0 {
+				currentPlaybackSession.Position = pos
+			}
+			if prefetchedPlaybackWindow != nil && prefetchedPlaybackWindow.Audio != "" && prefetchedPlaybackWindow.Audio != audio {
+				retirePlaybackWindowLocked(prefetchedPlaybackWindow)
+				prefetchedPlaybackWindow = nil
+			}
+			startSessionPreparationLocked()
+			wakeSessionPreparation()
+		}
+		swarmMu.Unlock()
+		c.sendEvent("audio_selected", map[string]interface{}{
+			"ok":    applied,
+			"audio": audio,
+		})
 	case "get_subtitle":
 		go c.handleWSGetSubtitle(cmd)
 	case "seek", "request_window":
-		if ticket, _ := cmd["playbackTicket"].(string); ticket != "" && hasActivePlaybackGrant(ticket) {
-			c.setAuthorizedTicket(ticket)
-		}
-		quality, _ := cmd["quality"].(string)
-		if quality == "" {
-			quality = "1080p"
-		}
-		audio, _ := cmd["audio"].(string)
-		subtitle, _ := cmd["subtitle"].(string)
-		if subtitle != "" && subtitle != "off" {
-			c.setActiveSubtitleTrack(subtitle)
-		}
-		pos := 0.0
-		if p, ok := cmd["position"].(float64); ok {
-			pos = p
-		}
-		normalizedPos := math.Floor(pos/4) * 4
-		if normalizedPos < 0 {
-			normalizedPos = 0
-		}
-		preparePlaybackMu.Lock()
-		swarmMu.Lock()
-		if subtitle != "" {
-			validSub := false
-			for _, track := range subtitleTracksLocked() {
-				if track.ID == subtitle {
-					validSub = true
-					break
-				}
-			}
-			if !validSub {
-				subtitle = ""
-			} else {
-				c.setActiveSubtitleTrack(subtitle)
-			}
-		}
-		if audio != "" && len(selectedAudioCandidates) > 0 {
-			validAudio := false
-			for _, candidate := range selectedAudioCandidates {
-				if candidate.Language == audio {
-					validAudio = true
-					break
-				}
-			}
-			if !validAudio {
-				audio = ""
-			}
-		}
-		targetAudio := audio
-		if targetAudio == "" && len(selectedAudioCandidates) > 0 {
-			targetAudio = selectedAudioCandidates[0].Language
-			for _, candidate := range selectedAudioCandidates {
-				if candidate.Language == "jpn" {
-					targetAudio = "jpn"
-					break
-				}
-			}
-		}
-		previous := currentPlaybackWindow
-		mediaSwitch := previous != nil && previous.ctx.Err() == nil &&
-			(previous.Quality != quality || (previous.Audio != "" && targetAudio != "" && previous.Audio != targetAudio))
-		if mediaSwitch {
-			restoreParkedPlaybackTimelineLocked(quality, targetAudio, normalizedPos)
-		}
-		existing := currentPlaybackWindow
-		timelineStart, minRetainedStart, cachedEnd, hasReadyTimeline := activeContinuousWindowRangeLocked()
-		sameMedia := existing != nil && existing.ctx.Err() == nil &&
-			existing.Quality == quality &&
-			(existing.Audio == "" || targetAudio == "" || existing.Audio == targetAudio)
-		reuseCurrentExact := sameMedia &&
-			math.Abs(existing.Start-normalizedPos) < 0.05 &&
-			(existing.Status == "preparing" || existing.Status == "ready")
-		reuseContinuousRange := sameMedia && hasReadyTimeline &&
-			existing.ContinuousPlaylistURL != "" &&
-			normalizedPos >= minRetainedStart-0.05 &&
-			normalizedPos < cachedEnd-0.5
-		reuseExisting := reuseCurrentExact || reuseContinuousRange
-		previousSession := currentPlaybackSession
-		applied := applyPlaybackSessionCommandLocked(playbackSessionCommand{
-			Action:        "seek",
-			Quality:       quality,
-			Audio:         audio,
-			Subtitle:      subtitle,
-			Position:      normalizedPos,
-			Playing:       true,
-			BufferSeconds: 30,
-		})
-		readyWindowID := ""
-		readyURL := ""
-		continuousURL := ""
-		readyTimelineStart := 0.0
-		readyCachedEnd := 0.0
-		reusedTimeline := false
-		if applied {
-			if reuseExisting {
-				if existing.Audio == "" && currentPlaybackSession.Audio != "" {
-					existing.Audio = currentPlaybackSession.Audio
-				}
-				if reuseContinuousRange || existing.Status == "ready" {
-					readyWindowID = existing.ID
-					readyURL = existing.PlaylistURL
-					continuousURL = existing.ContinuousPlaylistURL
-					readyTimelineStart = timelineStart
-					readyCachedEnd = cachedEnd
-					reusedTimeline = reuseContinuousRange
-				}
-			} else if mediaSwitch && currentPlaybackWindow == previous {
-				// Keep the previous quality/audio encoded media for a later switch back.
-				parkActivePlaybackTimelineLocked()
-			} else {
-				cancelPlaybackWindowLocked()
-			}
-		}
-		swarmMu.Unlock()
-		ok := applied
-		if applied && !reuseExisting {
-			ok = requestPlaybackWindow(quality, normalizedPos)
-			if !ok {
-				swarmMu.Lock()
-				currentPlaybackSession = previousSession
-				swarmMu.Unlock()
-			}
-		}
-		if ok {
-			swarmMu.Lock()
-			startSessionPreparationLocked()
-			swarmMu.Unlock()
-		}
-		preparePlaybackMu.Unlock()
-		c.sendEvent("window_requested", map[string]interface{}{
-			"quality":        quality,
-			"position":       normalizedPos,
-			"accepted":       ok,
-			"reusedTimeline": reusedTimeline,
-		})
-		if ok && (continuousURL != "" || readyURL != "") {
-			c.sendEvent("window_ready", map[string]interface{}{
-				"windowId":              readyWindowID,
-				"quality":               quality,
-				"start":                 normalizedPos,
-				"timelineStart":         readyTimelineStart,
-				"minRetainedStart":      minRetainedStart,
-				"cachedEnd":             readyCachedEnd,
-				"playlistUrl":           readyURL,
-				"continuousPlaylistUrl": continuousURL,
-				"status":                "ready",
-				"reusedTimeline":        reusedTimeline,
-			})
-		}
+		seq := c.seekSeq.Add(1)
+		go c.handleWSSeek(cmd, seq)
 	case "progress":
-		if ticket, _ := cmd["playbackTicket"].(string); ticket != "" && hasActivePlaybackGrant(ticket) {
+		ticket, _ := cmd["playbackTicket"].(string)
+		if ticket != "" && hasActivePlaybackGrant(ticket) {
 			c.setAuthorizedTicket(ticket)
 		}
+		c.touchSession(ticket)
 		pos := 0.0
 		if p, ok := cmd["position"].(float64); ok {
 			pos = p
@@ -490,6 +393,20 @@ func (c *wsClient) handleCommand(cmd map[string]interface{}) {
 					})
 				} else {
 					currentPlaybackSession.Position = pos
+					if audio != "" && audio != currentPlaybackSession.Audio {
+						canonAudio := canonicalLanguage(audio)
+						for _, cand := range selectedAudioCandidates {
+							if canonicalLanguage(cand.Language) == canonAudio {
+								currentPlaybackSession.Audio = cand.Language
+								if prefetchedPlaybackWindow != nil && prefetchedPlaybackWindow.Audio != "" && prefetchedPlaybackWindow.Audio != cand.Language {
+									retirePlaybackWindowLocked(prefetchedPlaybackWindow)
+									prefetchedPlaybackWindow = nil
+								}
+								wakeSessionPreparation()
+								break
+							}
+						}
+					}
 					if subtitle != "" {
 						currentPlaybackSession.Subtitle = subtitle
 					}
@@ -566,21 +483,165 @@ func (c *wsClient) handleCommand(cmd map[string]interface{}) {
 	}
 }
 
-func (c *wsClient) sendEvent(event string, payload interface{}) {
-	if event == "subtitle_data" {
-		if sub, ok := payload.(wsSubtitlePayload); ok && strings.Contains(sub.VTT, "-->") {
-			if targetLang, _, isTranslated := parseTranslatedTrackID(sub.TrackID); isTranslated {
-				ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-				if translated, _, err := translateWebVTT(ctx, sub.VTT, targetLang); translated != "" && (err == nil || translated != sub.VTT) {
-					sub.VTT = translated
-					payload = sub
-				} else if err != nil {
-					appendLog(fmt.Sprintf("Subtitle translation failed track=%s lang=%s err=%v", sub.TrackID, targetLang, err))
-				}
-				cancel()
+func (c *wsClient) handleWSSeek(cmd map[string]interface{}, seq uint64) {
+	ticket, _ := cmd["playbackTicket"].(string)
+	if ticket != "" && hasActivePlaybackGrant(ticket) {
+		c.setAuthorizedTicket(ticket)
+	}
+	c.touchSession(ticket)
+	quality, _ := cmd["quality"].(string)
+	if quality == "" {
+		quality = "1080p"
+	}
+	audio, _ := cmd["audio"].(string)
+	subtitle, _ := cmd["subtitle"].(string)
+	if subtitle != "" && subtitle != "off" {
+		c.setActiveSubtitleTrack(subtitle)
+	}
+	pos := 0.0
+	if p, ok := cmd["position"].(float64); ok {
+		pos = p
+	}
+	normalizedPos := math.Floor(pos/4) * 4
+	if normalizedPos < 0 {
+		normalizedPos = 0
+	}
+	preparePlaybackMu.Lock()
+	if seq != c.seekSeq.Load() {
+		preparePlaybackMu.Unlock()
+		return
+	}
+	swarmMu.Lock()
+	if subtitle != "" {
+		validSub := false
+		for _, track := range subtitleTracksLocked() {
+			if track.ID == subtitle {
+				validSub = true
+				break
+			}
+		}
+		if !validSub {
+			subtitle = ""
+		} else {
+			c.setActiveSubtitleTrack(subtitle)
+		}
+	}
+	if audio != "" && len(selectedAudioCandidates) > 0 {
+		validAudio := false
+		for _, candidate := range selectedAudioCandidates {
+			if candidate.Language == audio {
+				validAudio = true
+				break
+			}
+		}
+		if !validAudio {
+			audio = ""
+		}
+	}
+	targetAudio := audio
+	if targetAudio == "" && len(selectedAudioCandidates) > 0 {
+		targetAudio = selectedAudioCandidates[0].Language
+		for _, candidate := range selectedAudioCandidates {
+			if candidate.Language == "jpn" {
+				targetAudio = "jpn"
+				break
 			}
 		}
 	}
+	previous := currentPlaybackWindow
+	mediaSwitch := previous != nil && previous.ctx.Err() == nil &&
+		(previous.Quality != quality || (previous.Audio != "" && targetAudio != "" && previous.Audio != targetAudio))
+	if mediaSwitch {
+		restoreParkedPlaybackTimelineLocked(quality, targetAudio, normalizedPos)
+	}
+	existing := currentPlaybackWindow
+	timelineStart, minRetainedStart, cachedEnd, hasReadyTimeline := activeContinuousWindowRangeLocked()
+	sameMedia := existing != nil && existing.ctx.Err() == nil &&
+		existing.Quality == quality &&
+		(existing.Audio == "" || targetAudio == "" || existing.Audio == targetAudio)
+	reuseCurrentExact := sameMedia &&
+		math.Abs(existing.Start-normalizedPos) < 0.05 &&
+		(existing.Status == "preparing" || existing.Status == "ready")
+	reuseContinuousRange := sameMedia && hasReadyTimeline &&
+		existing.ContinuousPlaylistURL != "" &&
+		normalizedPos >= minRetainedStart-0.05 &&
+		normalizedPos < cachedEnd-0.5
+	reuseExisting := reuseCurrentExact || reuseContinuousRange
+	previousSession := currentPlaybackSession
+	applied := applyPlaybackSessionCommandLocked(playbackSessionCommand{
+		Action:        "seek",
+		Quality:       quality,
+		Audio:         audio,
+		Subtitle:      subtitle,
+		Position:      normalizedPos,
+		Playing:       true,
+		BufferSeconds: 30,
+	})
+	readyWindowID := ""
+	readyURL := ""
+	continuousURL := ""
+	readyTimelineStart := 0.0
+	readyCachedEnd := 0.0
+	reusedTimeline := false
+	if applied {
+		if reuseExisting {
+			if existing.Audio == "" && currentPlaybackSession.Audio != "" {
+				existing.Audio = currentPlaybackSession.Audio
+			}
+			if reuseContinuousRange || existing.Status == "ready" {
+				readyWindowID = existing.ID
+				readyURL = existing.PlaylistURL
+				continuousURL = existing.ContinuousPlaylistURL
+				readyTimelineStart = timelineStart
+				readyCachedEnd = cachedEnd
+				reusedTimeline = reuseContinuousRange
+			}
+		} else if mediaSwitch && currentPlaybackWindow == previous {
+			// Keep the previous quality/audio encoded media for a later switch back.
+			parkActivePlaybackTimelineLocked()
+		} else {
+			cancelPlaybackWindowLocked()
+		}
+	}
+	swarmMu.Unlock()
+	ok := applied
+	if applied && !reuseExisting {
+		ok = requestPlaybackWindow(quality, normalizedPos)
+		if !ok {
+			swarmMu.Lock()
+			currentPlaybackSession = previousSession
+			swarmMu.Unlock()
+		}
+	}
+	if ok {
+		swarmMu.Lock()
+		startSessionPreparationLocked()
+		swarmMu.Unlock()
+	}
+	preparePlaybackMu.Unlock()
+	c.sendEvent("window_requested", map[string]interface{}{
+		"quality":        quality,
+		"position":       normalizedPos,
+		"accepted":       ok,
+		"reusedTimeline": reusedTimeline,
+	})
+	if ok && (continuousURL != "" || readyURL != "") {
+		c.sendEvent("window_ready", map[string]interface{}{
+			"windowId":              readyWindowID,
+			"quality":               quality,
+			"start":                 normalizedPos,
+			"timelineStart":         readyTimelineStart,
+			"minRetainedStart":      minRetainedStart,
+			"cachedEnd":             readyCachedEnd,
+			"playlistUrl":           readyURL,
+			"continuousPlaylistUrl": continuousURL,
+			"status":                "ready",
+			"reusedTimeline":        reusedTimeline,
+		})
+	}
+}
+
+func (c *wsClient) enqueueEvent(event string, payload interface{}) {
 	swarmMu.RLock()
 	gen := playbackGeneration
 	swarmMu.RUnlock()
@@ -592,6 +653,62 @@ func (c *wsClient) sendEvent(event string, payload interface{}) {
 	if err == nil {
 		_ = c.enqueueRaw(data)
 	}
+}
+
+func (c *wsClient) sendEvent(event string, payload interface{}) {
+	if event == "subtitle_data" {
+		if sub, ok := payload.(wsSubtitlePayload); ok && strings.Contains(sub.VTT, "-->") {
+			if targetLang, _, isTranslated := parseTranslatedTrackID(sub.TrackID); isTranslated {
+				if c.getActiveSubtitleTrack() != sub.TrackID {
+					return
+				}
+				lang := normalizeTranslateLang(targetLang)
+				if cached, hit := readSubtitleTranslateCache(subtitleTranslateCacheKey(sub.VTT, lang)); hit {
+					sub.VTT = cached
+					c.enqueueEvent(event, sub)
+					return
+				}
+				c.enqueueEvent("subtitle_pending", map[string]interface{}{
+					"trackId":     sub.TrackID,
+					"blockStart":  sub.BlockStart,
+					"translating": true,
+				})
+				// Offload uncached HTTP translation so sendEvent never stalls
+				// subtitleBundle workers, handleWSPrepare loops, or other WS clients.
+				go func(subCopy wsSubtitlePayload, langCode string) {
+					parent := c.ctx
+					if parent == nil {
+						parent = context.Background()
+					}
+					select {
+					case wsTranslateSlots <- struct{}{}:
+						defer func() { <-wsTranslateSlots }()
+					case <-parent.Done():
+						return
+					}
+					if c.getActiveSubtitleTrack() != subCopy.TrackID {
+						return
+					}
+					ctx, cancel := context.WithTimeout(parent, 35*time.Second)
+					defer cancel()
+					stillActive := func() bool {
+						return parent.Err() == nil && c.getActiveSubtitleTrack() == subCopy.TrackID
+					}
+					if translated, _, err := translateWebVTTWithGuard(ctx, subCopy.VTT, langCode, stillActive); translated != "" && (err == nil || translated != subCopy.VTT) {
+						subCopy.VTT = translated
+					} else if err != nil && err != context.Canceled && !strings.Contains(err.Error(), "cooldown active") {
+						appendLog(fmt.Sprintf("Subtitle translation failed track=%s lang=%s err=%v", subCopy.TrackID, langCode, err))
+					}
+					if !stillActive() {
+						return
+					}
+					c.enqueueEvent(event, subCopy)
+				}(sub, targetLang)
+				return
+			}
+		}
+	}
+	c.enqueueEvent(event, payload)
 }
 
 func broadcastToSession(sessionID, event string, payload interface{}) {
@@ -935,6 +1052,8 @@ func buildTelemetrySnapshotPayload() map[string]interface{} {
 	links := activeSwarmLinkCountLocked()
 	rate := downloadRateStr
 	qualities := append([]string(nil), currentMixQualities...)
+	audioChoices := append([]string(nil), currentMixAudios...)
+	audioTrackCount := len(manifestAudioTracksLocked())
 	subtitleTracks := manifestSubtitleTracksLocked()
 	subtitleTrackCount := len(subtitleTracks)
 	qualityCounts, probedSources, totalSources := qualitySourceCountsLocked()
@@ -966,6 +1085,8 @@ func buildTelemetrySnapshotPayload() map[string]interface{} {
 		"totalUploaded":       totalUploadedStr,
 		"totalDownloaded":     totalDownloadedStr,
 		"qualities":           qualities,
+		"audioChoices":        audioChoices,
+		"audioTrackCount":     audioTrackCount,
 		"qualitySourceCounts": qualityCounts,
 		"probedSources":       probedSources,
 		"totalSources":        totalSources,

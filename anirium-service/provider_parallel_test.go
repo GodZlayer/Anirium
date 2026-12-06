@@ -82,3 +82,35 @@ func TestProviderWorkersAreConcurrentAuthorizedAndOrdered(t *testing.T) {
 		t.Fatal("workers did not finish")
 	}
 }
+
+func TestParallelProviderSearchWithGraceReturnsEarly(t *testing.T) {
+	providerMu.Lock()
+	old := providerServers
+	providerServers = []ProviderServer{
+		{ID: "fast", Enabled: true, TimeoutMS: 5000},
+		{ID: "offline", Enabled: true, TimeoutMS: 5000},
+	}
+	providerMu.Unlock()
+	defer func() { providerMu.Lock(); providerServers = old; providerMu.Unlock() }()
+
+	started := time.Now()
+	got := parallelProviderSearchWithGrace(
+		PlaybackPrepareRequest{AuthorizedAddonIDs: []string{"fast", "offline"}},
+		nil,
+		150*time.Millisecond,
+		func(_ PlaybackPrepareRequest, ctx context.Context, servers []ProviderServer) []string {
+			if servers[0].ID == "fast" {
+				return []string{"magnet-fast"}
+			}
+			<-ctx.Done()
+			return nil
+		},
+	)
+	elapsed := time.Since(started)
+	if !reflect.DeepEqual(got, []string{"magnet-fast"}) {
+		t.Fatalf("unexpected results: %v", got)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("graceDelay did not return early: took %v", elapsed)
+	}
+}

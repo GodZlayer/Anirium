@@ -9,7 +9,13 @@ import (
 )
 
 func convertSidecarVTT(parent context.Context, content []byte, extension string) (string, error) {
-	format := map[string]string{".srt": "srt", ".ass": "ass", ".vtt": "webvtt"}[strings.ToLower(extension)]
+	ext := strings.ToLower(extension)
+	if ext == ".ass" || ext == ".ssa" {
+		if converted, ok := convertASSToEnrichedWebVTT(string(content), false); ok {
+			return converted, nil
+		}
+	}
+	format := map[string]string{".srt": "srt", ".ass": "ass", ".ssa": "ass", ".vtt": "webvtt"}[ext]
 	if format == "" {
 		return "", fmt.Errorf("unsupported subtitle format")
 	}

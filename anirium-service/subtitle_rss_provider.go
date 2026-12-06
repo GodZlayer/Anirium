@@ -13,12 +13,12 @@ import (
 )
 
 var (
-	htmlHrefRe       = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']([^"'#]+)["'][^>]*>(.*?)</a>`)
-	htmlTagStripRe   = regexp.MustCompile(`(?s)<[^>]+>`)
-	subSeasonEpRe    = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])s0*(\d{1,2})\s*e0*(\d{1,4})(?:v\d)?(?:$|[\s._\-\]\),/])`)
-	subSeasonOnlyRe  = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])(?:season|temp|temporada)[\s._\-]*0*(\d{1,2})(?:$|[\s._\-\]\),/])`)
-	subEpisodeNumRe  = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])(?:ep?|episode|s\d{1,2}e)?0*(\d{1,4})(?:v\d)?(?:$|[\s._\-\]\),/])`)
-	subNonWordRe     = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+	htmlHrefRe      = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']([^"'#]+)["'][^>]*>(.*?)</a>`)
+	htmlTagStripRe  = regexp.MustCompile(`(?s)<[^>]+>`)
+	subSeasonEpRe   = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])s0*(\d{1,2})\s*e0*(\d{1,4})(?:v\d)?(?:$|[\s._\-\]\),/])`)
+	subSeasonOnlyRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])(?:season|temp|temporada)[\s._\-]*0*(\d{1,2})(?:$|[\s._\-\]\),/])`)
+	subEpisodeNumRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(/])(?:ep?|episode|s\d{1,2}e)?0*(\d{1,4})(?:v\d)?(?:$|[\s._\-\]\),/])`)
+	subNonWordRe    = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 )
 
 var subtitleTitleStopwords = map[string]bool{

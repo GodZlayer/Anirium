@@ -70,8 +70,26 @@ func sessionContinuousPreparationLocked() bool {
 // browser polls may observe media but must never move the new session's clock.
 func updateSessionPositionLocked(timeline string, position float64, audio string) bool {
 	window := currentPlaybackWindow
-	if !sessionContinuousPreparationLocked() || window == nil || window.ctx.Err() != nil || !isFiniteWindowPosition(position) || audio != currentPlaybackSession.Audio {
+	if !sessionContinuousPreparationLocked() || window == nil || window.ctx.Err() != nil || !isFiniteWindowPosition(position) {
 		return false
+	}
+	if audio != currentPlaybackSession.Audio {
+		if window.Audio != "" || audio == "" {
+			return false
+		}
+		validAudio := false
+		canon := canonicalLanguage(audio)
+		for _, cand := range selectedAudioCandidates {
+			if canonicalLanguage(cand.Language) == canon {
+				audio = cand.Language
+				validAudio = true
+				break
+			}
+		}
+		if !validAudio {
+			return false
+		}
+		currentPlaybackSession.Audio = audio
 	}
 	if timeline != "/hls/"+window.timelineID+"-video/master.m3u8" {
 		return false

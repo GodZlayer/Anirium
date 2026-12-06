@@ -3,12 +3,42 @@ package main
 import (
 	"fmt"
 	"net"
+	"sync"
+	"time"
+)
+
+const lanIPCacheTTL = 15 * time.Second
+
+var (
+	lanIPMu          sync.Mutex
+	cachedLANIP      string
+	cachedLANExpires time.Time
 )
 
 // detectPrimaryLANIPv4 returns the machine's primary private IPv4 address on the
 // local network (e.g. 192.168.x.x, 10.x.x.x, 172.16-31.x.x), or "" if none is
-// available. It never returns a loopback (127.0.0.1) or link-local address.
+// available. Results are cached for 15 seconds so Win32 WM_PAINT and /health
+// polls never stall on repeated OS routing/adapter syscalls.
 func detectPrimaryLANIPv4() string {
+	now := time.Now()
+	lanIPMu.Lock()
+	if now.Before(cachedLANExpires) {
+		ip := cachedLANIP
+		lanIPMu.Unlock()
+		return ip
+	}
+	lanIPMu.Unlock()
+
+	ip := detectPrimaryLANIPv4Uncached()
+
+	lanIPMu.Lock()
+	cachedLANIP = ip
+	cachedLANExpires = time.Now().Add(lanIPCacheTTL)
+	lanIPMu.Unlock()
+	return ip
+}
+
+func detectPrimaryLANIPv4Uncached() string {
 	// Ask the OS routing table which local IPv4 address would reach the internet.
 	// UDP dial does not transmit packets on the wire.
 	if conn, err := net.Dial("udp4", "8.8.8.8:80"); err == nil {

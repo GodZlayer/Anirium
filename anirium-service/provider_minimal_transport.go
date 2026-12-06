@@ -206,7 +206,7 @@ func searchMinimalProvider(ctx context.Context, endpoint string, id string, quer
 			continue
 		}
 		seenHashes[res.hash] = true
-		result := ProviderSearchResult{Provider: id, Title: raw.Title, Magnet: res.magnet, InfoHash: res.hash}
+		result := ProviderSearchResult{Provider: id, Title: raw.Title, Magnet: res.magnet, InfoHash: res.hash, NeedsTitleMatch: true}
 		if raw.Seeders != nil && *raw.Seeders >= 0 {
 			result.Seeders = *raw.Seeders
 		}

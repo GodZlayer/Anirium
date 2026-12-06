@@ -40,6 +40,18 @@ func collectContinuousWindowParts(anchor, suffix string, windows []*playbackWind
 		if window.ctx.Err() != nil || window.Status != "ready" {
 			break
 		}
+		if suffix == "video" && window.Audio == "" && currentPlaybackSession.Generation == playbackGeneration && currentPlaybackSession.Audio != "" {
+			hasActiveAudio := false
+			for _, tr := range window.AudioTracks {
+				if tr.Status == "ready" && canonicalLanguage(tr.Language) == canonicalLanguage(currentPlaybackSession.Audio) {
+					hasActiveAudio = true
+					break
+				}
+			}
+			if !hasActiveAudio && len(window.AudioTracks) > 0 {
+				break
+			}
+		}
 		runtime, ok := readyVariantSnapshot(window.ID + "-" + suffix)
 		if !ok {
 			break

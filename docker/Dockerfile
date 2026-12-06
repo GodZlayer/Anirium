@@ -8,13 +8,14 @@ RUN apk add --no-cache \
     libxml2-dev \
     zip \
     unzip \
+    sqlite \
     sqlite-dev \
     oniguruma-dev \
     nodejs \
     npm
 
 # Instalar extensões PHP do Laravel
-RUN docker-php-ext-install pdo pdo_sqlite mbstring bcmath gd
+RUN docker-php-ext-install pdo pdo_sqlite mbstring bcmath gd pcntl
 
 # Copiar Composer oficial
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer

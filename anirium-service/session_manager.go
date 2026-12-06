@@ -262,6 +262,12 @@ func (m *SessionManager) GetByTicket(ticket string) (*PlaybackSlot, bool) {
 	return slot, ok
 }
 
+func (m *SessionManager) TouchByTicket(ticket string) {
+	if slot, ok := m.GetByTicket(ticket); ok && slot != nil {
+		slot.Touch()
+	}
+}
+
 func (m *SessionManager) Close(sessionID string) bool {
 	id := strings.TrimSpace(sessionID)
 	if id == "" {

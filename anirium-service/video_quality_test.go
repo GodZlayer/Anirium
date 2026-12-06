@@ -73,3 +73,23 @@ func TestExpandDownscaleQualities(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectStartupQualityCapsAt1080p(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{in: []string{"4k"}, want: "1080p"},
+		{in: []string{"4k", "1440p", "1080p", "720p"}, want: "1080p"},
+		{in: []string{"1440p"}, want: "1080p"},
+		{in: []string{"1080p", "720p"}, want: "1080p"},
+		{in: []string{"720p", "480p"}, want: "720p"},
+		{in: []string{"480p"}, want: "480p"},
+		{in: nil, want: ""},
+	}
+	for _, tc := range cases {
+		if got := selectStartupQuality(tc.in); got != tc.want {
+			t.Fatalf("selectStartupQuality(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

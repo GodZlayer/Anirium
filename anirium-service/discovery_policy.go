@@ -29,6 +29,61 @@ func discoveryInventoryBudget() time.Duration {
 	return 120 * time.Second
 }
 
+func magnetDisplayLower(magnet string) string {
+	name := ""
+	if u, err := url.Parse(magnet); err == nil {
+		name = u.Query().Get("dn")
+	}
+	if name == "" {
+		if decoded, err := url.QueryUnescape(magnet); err == nil {
+			name = decoded
+		} else {
+			name = magnet
+		}
+	}
+	return strings.ToLower(name)
+}
+
+func isMultiOrPorMagnet(magnet string) bool {
+	hint := lookupSourceAudioHint(magnet)
+	if hint == "por" || hint == "multi" {
+		return true
+	}
+	lower := magnetDisplayLower(magnet)
+	if isFrenchOnlyMultiTitle(lower) {
+		return false
+	}
+	return strings.Contains(lower, "pt-br") ||
+		strings.Contains(lower, "ptbr") ||
+		strings.Contains(lower, "portugues") ||
+		strings.Contains(lower, "dublado") ||
+		strings.Contains(lower, "multi-audio") ||
+		strings.Contains(lower, "multi audio") ||
+		strings.Contains(lower, ".multi.") ||
+		strings.Contains(lower, " multi ") ||
+		strings.Contains(lower, "[multi]")
+}
+
+func isDualAudioMagnet(magnet string) bool {
+	if lookupSourceAudioHint(magnet) == "dual" {
+		return true
+	}
+	lower := magnetDisplayLower(magnet)
+	return strings.Contains(lower, "dual-audio") ||
+		strings.Contains(lower, "dual audio") ||
+		strings.Contains(lower, ".dual.") ||
+		strings.Contains(lower, " dual ") ||
+		strings.Contains(lower, "[dual]")
+}
+
+func isLowPriorityJunkMagnet(magnet string) bool {
+	lower := magnetDisplayLower(magnet)
+	return strings.Contains(lower, "xvid") || strings.Contains(lower, ".avi")
+}
+
+// selectPriorityMagnets returns up to limit magnets prioritizing fast startup
+// while guaranteeing slots for global multi-audio / PT-BR dubbed releases and
+// dual-audio releases inside the fast discovery window.
 func selectPriorityMagnets(magnets []string, limit int) []string {
 	if limit <= 0 || len(magnets) == 0 {
 		return nil
@@ -37,50 +92,91 @@ func selectPriorityMagnets(magnets []string, limit int) []string {
 		limit = len(magnets)
 	}
 	selected := make([]string, 0, limit)
-	chosen := make(map[int]bool, limit)
-	for i := 0; i < len(magnets) && i < 2 && len(selected) < limit; i++ {
-		selected = append(selected, magnets[i])
+	chosen := make([]bool, len(magnets))
+	addIdx := func(i int) bool {
+		if i < 0 || i >= len(magnets) || chosen[i] || len(selected) >= limit {
+			return false
+		}
 		chosen[i] = true
+		selected = append(selected, magnets[i])
+		return true
 	}
-	multiKeywords := []string{
-		"multisub", "multi-sub", "multi sub", "pt-br", "ptbr", "portugues",
-		"brazil", "por", "dual", "erai-raws", "subsplease", "amzn", "b-global",
-		"dkb", "asw", "netflix", "multi", "toonshub", "varyg", "judas", "ember", "crunchyroll",
-	}
-	for i := 2; i < len(magnets) && len(selected) < limit; i++ {
+
+	// 1. Direct HTTPS streams first.
+	for i := range magnets {
 		if isDirectHTTPSMediaURL(magnets[i]) {
-			selected = append(selected, magnets[i])
-			chosen[i] = true
-			continue
+			addIdx(i)
 		}
-		name := ""
-		if u, err := url.Parse(magnets[i]); err == nil {
-			name = u.Query().Get("dn")
-		}
-		if name == "" {
-			if decoded, err := url.QueryUnescape(magnets[i]); err == nil {
-				name = decoded
-			} else {
-				name = magnets[i]
-			}
-		}
-		lower := strings.ToLower(name)
-		matched := false
-		for _, kw := range multiKeywords {
-			if strings.Contains(lower, kw) {
-				matched = true
+	}
+
+	// 2. Top 1 overall non-junk magnet for immediate startup.
+	for i := range magnets {
+		if !isLowPriorityJunkMagnet(magnets[i]) {
+			if addIdx(i) {
 				break
 			}
 		}
-		if matched {
-			selected = append(selected, magnets[i])
-			chosen[i] = true
+	}
+
+	// 3. Up to 4 global multi-audio / PT-BR dubbed magnets.
+	multiAdded := 0
+	for i := range magnets {
+		if multiAdded >= 4 || len(selected) >= limit {
+			break
+		}
+		if isMultiOrPorMagnet(magnets[i]) && !isLowPriorityJunkMagnet(magnets[i]) {
+			if addIdx(i) {
+				multiAdded++
+			}
 		}
 	}
-	for i := 0; i < len(magnets) && len(selected) < limit; i++ {
-		if !chosen[i] {
-			selected = append(selected, magnets[i])
+
+	// 4. Up to 3 dual-audio magnets.
+	dualAdded := 0
+	for i := range magnets {
+		if dualAdded >= 3 || len(selected) >= limit {
+			break
 		}
+		if isDualAudioMagnet(magnets[i]) && !isLowPriorityJunkMagnet(magnets[i]) {
+			if addIdx(i) {
+				dualAdded++
+			}
+		}
+	}
+
+	// 5. Fill remaining slots with clean simulcast groups, then non-junk, then remainder.
+	simulcastKeywords := []string{
+		"subsplease", "erai-raws", "toonshub", "varyg", "judas", "ember",
+		"crunchyroll", "amzn", "b-global", "dkb", "asw", "netflix", "multisub", "multi-sub",
+	}
+	for i := range magnets {
+		if len(selected) >= limit {
+			break
+		}
+		if chosen[i] || isLowPriorityJunkMagnet(magnets[i]) {
+			continue
+		}
+		lower := magnetDisplayLower(magnets[i])
+		for _, kw := range simulcastKeywords {
+			if strings.Contains(lower, kw) {
+				addIdx(i)
+				break
+			}
+		}
+	}
+	for i := range magnets {
+		if len(selected) >= limit {
+			break
+		}
+		if !chosen[i] && !isLowPriorityJunkMagnet(magnets[i]) {
+			addIdx(i)
+		}
+	}
+	for i := range magnets {
+		if len(selected) >= limit {
+			break
+		}
+		addIdx(i)
 	}
 	return selected
 }
@@ -117,11 +213,31 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 			if preferred := globalEpisodeStorage.preferredMagnetsForEpisode(epKey); len(preferred) > 0 {
 				pinned := make([]string, 0, len(orderedMagnets))
 				seen := make(map[string]bool, len(orderedMagnets))
+				// Pin at most 4 previously played magnets at the front so fast discovery
+				// always retains slots for global multi-audio / PT-BR releases.
+				prefAdded := 0
 				for _, mag := range preferred {
+					if prefAdded >= 4 {
+						break
+					}
 					k := magnetStorageKey(mag)
 					if k != "" && !seen[k] {
 						seen[k] = true
 						pinned = append(pinned, mag)
+						prefAdded++
+					}
+				}
+				// Ensure up to 4 multi-audio / PT-BR candidates appear right after pinned magnets.
+				multiAdded := 0
+				for _, mag := range orderedMagnets {
+					if multiAdded >= 4 {
+						break
+					}
+					k := magnetStorageKey(mag)
+					if k != "" && !seen[k] && isMultiOrPorMagnet(mag) && !isLowPriorityJunkMagnet(mag) {
+						seen[k] = true
+						pinned = append(pinned, mag)
+						multiAdded++
 					}
 				}
 				for _, mag := range orderedMagnets {
@@ -286,14 +402,15 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 				}
 
 				probeStarted := time.Now()
-				magnetCtx, cancelMagnet := context.WithTimeout(probeCtx, 20*time.Second)
+				magnetCtx, cancelMagnet := context.WithTimeout(probeCtx, 25*time.Second)
 				probeMixFileContext(magnetCtx, src, generation)
 				cancelMagnet()
+				benchKey := resolveMediaSource(src).Magnet
 				if !recordProbeOutcome(src) {
-					globalMagnetBenchmarks.RecordRead(src, time.Since(probeStarted), true)
+					globalMagnetBenchmarks.RecordRead(benchKey, time.Since(probeStarted), true)
 					return
 				}
-				globalMagnetBenchmarks.RecordTTFM(src, time.Since(probeStarted))
+				globalMagnetBenchmarks.RecordTTFM(benchKey, time.Since(probeStarted))
 				swarmMu.RLock()
 				if generation == playbackGeneration {
 					audioCount, subCount := 0, 0
@@ -304,7 +421,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 							subCount++
 						}
 					}
-					globalMagnetBenchmarks.RecordTrackRichness(src, audioCount, subCount)
+					globalMagnetBenchmarks.RecordTrackRichness(benchKey, audioCount, subCount)
 				}
 				swarmMu.RUnlock()
 				broadcastStartupTelemetry()
@@ -313,7 +430,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 					swarmMu.Lock()
 					sameGen := generation == playbackGeneration
 					if sameGen {
-						refreshAudioSelectionLocked()
+						appendLateAudioLanguagesLocked()
 					}
 					swarmMu.Unlock()
 					if sameGen {
@@ -367,7 +484,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 			}
 			defer func() { <-bgProbeSlots }()
 
-			magnetCtx, cancelMagnet := context.WithTimeout(bgCtx, 20*time.Second)
+			magnetCtx, cancelMagnet := context.WithTimeout(bgCtx, 25*time.Second)
 			probeMixFileContext(magnetCtx, source, generation)
 			cancelMagnet()
 			if recordProbeOutcome(source) && !triggerReady() && firstReadyFired.Load() {
@@ -375,7 +492,7 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 				swarmMu.Lock()
 				sameGen := generation == playbackGeneration
 				if sameGen {
-					refreshAudioSelectionLocked()
+					appendLateAudioLanguagesLocked()
 				}
 				swarmMu.Unlock()
 				if sameGen {
@@ -431,5 +548,3 @@ func discoverPlaybackInventory(parent context.Context, magnets []string, generat
 		}
 	}
 }
-
-

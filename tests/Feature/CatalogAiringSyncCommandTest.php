@@ -295,14 +295,18 @@ class CatalogAiringSyncCommandTest extends TestCase
         $this->assertContains(59741, $queriedMalIds);
         $this->assertNotContains(99999, $queriedMalIds);
         $this->assertSame(12, (int) DB::table('catalog_works')->where('id', $releasingAnimeId)->value('episode_count'));
-        $this->assertSame(3, DB::table('catalog_episodes')->where('work_id', $releasingAnimeId)->count());
+        $this->assertSame(4, DB::table('catalog_episodes')->where('work_id', $releasingAnimeId)->count());
+        $this->assertSame(
+            gmdate('Y-m-d\TH:i:s.000\Z', $futureAiringAt),
+            DB::table('catalog_episodes')->where('work_id', $releasingAnimeId)->where('number', 4)->value('air_date_utc')
+        );
         $this->assertSame(3, (int) DB::table('catalog_work_schedules')->where('work_id', $releasingAnimeId)->value('latest_episode_num'));
         $this->assertSame(0, DB::table('catalog_episodes')->where('work_id', $releasingMangaId)->count());
         $this->assertFalse(DB::table('catalog_work_schedules')->where('work_id', $releasingMangaId)->exists());
 
         $this->artisan('catalog:sync-airing')->assertSuccessful();
 
-        $this->assertSame(3, DB::table('catalog_episodes')->where('work_id', $releasingAnimeId)->count());
+        $this->assertSame(4, DB::table('catalog_episodes')->where('work_id', $releasingAnimeId)->count());
         $this->assertSame(3, (int) DB::table('catalog_work_schedules')->where('work_id', $releasingAnimeId)->value('latest_episode_num'));
     }
 

@@ -159,3 +159,77 @@ func TestStremioStreamFallsBackToVerifiedIMDbIdentityWhenKitsuMissing(t *testing
 		t.Fatalf("expected single-flight episodeIdentity lookup (1 call), got %d", resolveCalls.Load())
 	}
 }
+
+func TestStremioFallbackFromEmptyMALToKitsuDirectHTTPSStream(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			fmt.Fprint(w, `{"id":"fenixflix.fixture","types":["anime"],"resources":[{"name":"stream","types":["anime"],"idPrefixes":["mal","kitsu"]}]}`)
+		case "/stream/anime/mal:59741:1.json":
+			fmt.Fprint(w, `{"streams":[]}`)
+		case "/stream/anime/kitsu:49183:1.json":
+			fmt.Fprint(w, `{"streams":[{"name":"🇧🇷 Dublado\n🔥 Natsu","title":"1080p","url":"https://cdn.example.com/dublados/419771.mp4"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+	t.Setenv("ANIRIUM_PROVIDER_LOCAL_ORIGINS", remote.URL)
+
+	var manifest ProviderManifest
+	if err := json.Unmarshal([]byte(`{"id":"fenixflix.fixture","types":["anime"],"resources":[{"name":"stream","types":["anime"],"idPrefixes":["mal","kitsu"]}]}`), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	server := ProviderServer{ID: "fenixflix.fixture", ManifestURL: remote.URL + "/manifest.json", Enabled: true}
+	query := PlaybackPrepareRequest{MALID: 59741, KitsuID: 49183, Episode: 1, TitleRomaji: "Tsuihou sareta Tensei Juukishi"}
+	results := searchStremioStreams(context.Background(), server, manifest, query)
+	if len(results) != 1 {
+		t.Fatalf("expected 1 direct HTTPS stream after kitsu fallback, got %+v", results)
+	}
+	if results[0].Magnet != "https://cdn.example.com/dublados/419771.mp4" {
+		t.Fatalf("unexpected direct stream URL: %+v", results[0])
+	}
+	if results[0].AudioLangHint != "por" {
+		t.Fatalf("expected AudioLangHint=por, got %q", results[0].AudioLangHint)
+	}
+	if results[0].NeedsTitleMatch {
+		t.Fatal("stremio stream should not require RSS title matching")
+	}
+	sources, hints := pooledPlaybackSources(results)
+	if len(sources) != 1 || sources[0] != results[0].Magnet || hints[sources[0]] != "por" {
+		t.Fatalf("pooledPlaybackSources lost direct URL or hint: sources=%v hints=%v", sources, hints)
+	}
+	if persisted := onlyTorrentMagnets(sources); len(persisted) != 0 {
+		t.Fatalf("onlyTorrentMagnets should exclude direct HTTPS URLs: %v", persisted)
+	}
+}
+
+func TestSearchProviderServersPreservesStremioDirectStreamWithoutRomajiTitle(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			fmt.Fprint(w, `{"id":"fenixflix.test","types":["anime"],"resources":[{"name":"stream","types":["anime"],"idPrefixes":["kitsu"]}]}`)
+		case "/stream/anime/kitsu:49183:1.json":
+			fmt.Fprint(w, `{"streams":[{"name":"🇧🇷 Dublado\n🔥 Natsu","title":"🇧🇷 Dublado\n🔥 Natsu","url":"https://cdn.example.com/dublados/419771.mp4"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+	t.Setenv("ANIRIUM_PROVIDER_LOCAL_ORIGINS", remote.URL)
+
+	query := PlaybackPrepareRequest{
+		MALID:              59741,
+		KitsuID:            49183,
+		Episode:            1,
+		TitleRomaji:        "Tsuihou sareta Tensei Juukishi",
+		AuthorizedAddonIDs: []string{"fenixflix.test"},
+		AccountProviderServers: []ProviderServer{
+			{ID: "fenixflix.test", ManifestURL: remote.URL + "/manifest.json", Enabled: true, TimeoutMS: 5000},
+		},
+	}
+	results := searchProviderServers(query, context.Background())
+	if len(results) != 1 || results[0].Magnet != "https://cdn.example.com/dublados/419771.mp4" {
+		t.Fatalf("expected Stremio direct stream to survive searchProviderServers, got %+v", results)
+	}
+}

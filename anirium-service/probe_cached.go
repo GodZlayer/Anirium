@@ -18,6 +18,9 @@ func probeCachedInput(parent context.Context, cache *mediaInputCache, source str
 	// Discovery's deadline includes acquiring the progressive input. An
 	// unavailable peer must not hold an inventory worker for half an hour.
 	probeTimeout := 14 * time.Second
+	if resolved := resolveMediaSource(source); resolved.AudioHint == "por" || resolved.AudioHint == "multi" || resolved.FileBytes >= 1_200_000_000 {
+		probeTimeout = 22 * time.Second
+	}
 	if os.Getenv("ANIRIUM_E2E_CHILD") == "1" {
 		probeTimeout = 30 * time.Second
 	}

@@ -127,6 +127,11 @@ func requestPlaybackWindow(quality string, start float64, prefetch ...bool) bool
 		return false
 	}
 	isPrefetch := len(prefetch) > 0 && prefetch[0]
+	// Preserve unmuxed multi-audio topology across all prefetched windows on the
+	// same timelineID so MSE never mixes demuxed and muxed TS segments.
+	if isPrefetch && currentPlaybackWindow != nil && currentPlaybackWindow.Audio == "" {
+		selectedAudio = ""
+	}
 	// HTTP positions use a four-second grid; internal windows retain exact
 	// media boundaries, including fractional AAC padding. Resolve that grid
 	// back to the known successor rather than inventing a timeline gap.
@@ -166,7 +171,11 @@ func requestPlaybackWindow(quality string, start float64, prefetch ...bool) bool
 	if isPrefetch && currentPlaybackWindow != nil {
 		timelineOriginForWindow = currentPlaybackWindow.TimelineStart
 	}
-	initDuration := progressiveWindowDuration(isPrefetch, start, timelineOriginForWindow, sessionContinuousPreparationLocked(), os.Getenv("ANIRIUM_E2E_CHILD") == "1")
+	playheadPos := start
+	if currentPlaybackSession.Generation == playbackGeneration && currentPlaybackSession.Revision > 0 && currentPlaybackSession.Position > start {
+		playheadPos = currentPlaybackSession.Position
+	}
+	initDuration := progressiveWindowDurationForPlayhead(isPrefetch, start, timelineOriginForWindow, playheadPos, sessionContinuousPreparationLocked(), os.Getenv("ANIRIUM_E2E_CHILD") == "1")
 	window := &playbackWindow{ID: fmt.Sprintf("window-%d-%d", playbackGeneration, playbackWindowSequence), Start: start, Duration: initDuration, Quality: quality, Status: "preparing", AudioTracks: []AudioTrack{}, isPrefetch: isPrefetch, cancel: cancel, ctx: ctx}
 	window.EpisodeDuration = episodeDuration
 	window.preparationStarted = time.Now()
@@ -204,7 +213,30 @@ func requestPlaybackWindow(quality string, start float64, prefetch ...bool) bool
 		}
 	}
 	alternatives := audioCandidates(activeLinks, probedStreams)
-	if selectedAudio != "" && len(sources) > 0 {
+	if selectedAudio != "" && len(sources) > 0 && len(candidates) == 1 {
+		// If the primary video source does not embed the selected audio (e.g. "por"
+		// only exists in a compatible 1080p MULTi torrent), co-locate video onto that
+		// single unified torrent so bandwidth is not split across two separate swarms.
+		primaryHasAudio := false
+		for _, alt := range alternatives {
+			if alt.Source == sources[0] && alt.Language == selectedAudio {
+				primaryHasAudio = true
+				break
+			}
+		}
+		if !primaryHasAudio {
+			audioPool := connectionAudioPool(candidates[0], alternatives)
+			for _, audioCand := range audioPool {
+				if idx := indexOfString(sources, audioCand.Source); idx > 0 {
+					copy(sources[1:idx+1], sources[:idx])
+					sources[0] = audioCand.Source
+					if inputs != nil {
+						inputs.rememberVideoProducer(quality, audioCand.Source)
+					}
+					break
+				}
+			}
+		}
 		candidates = preferVideoSourceAudio(candidates, alternatives, sources[0])
 	}
 	policy := sharedAudioPolicy(connectionAudioPolicy(observedTransferCapacity), len(candidates))
@@ -218,10 +250,17 @@ func requestPlaybackWindow(quality string, start float64, prefetch ...bool) bool
 }
 
 func progressiveWindowDuration(isPrefetch bool, start, timelineStart float64, continuous, e2e bool) float64 {
+	return progressiveWindowDurationForPlayhead(isPrefetch, start, timelineStart, start, continuous, e2e)
+}
+
+func progressiveWindowDurationForPlayhead(isPrefetch bool, start, timelineStart, playhead float64, continuous, e2e bool) float64 {
 	if e2e || !continuous {
 		return 24.0
 	}
 	if !isPrefetch {
+		if playhead-start >= 2.0 {
+			return 8.0
+		}
 		return 4.0
 	}
 	ahead := start - timelineStart
@@ -245,6 +284,15 @@ func retainPlaybackWindowLocked(window *playbackWindow) {
 		retirePlaybackWindowLocked(retainedPlaybackWindows[0])
 		retainedPlaybackWindows = retainedPlaybackWindows[1:]
 	}
+}
+
+func indexOfString(slice []string, target string) int {
+	for i, s := range slice {
+		if s == target {
+			return i
+		}
+	}
+	return -1
 }
 
 func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, sources []string, candidates []AudioCandidate, policy AudioPolicy, alternatives ...[]AudioCandidate) {
@@ -474,6 +522,7 @@ func buildPlaybackWindow(window *playbackWindow, inputs *mediaInputCache, source
 				if workContext.Err() != nil {
 					break
 				}
+				activateAudioSequentialSource(workContext, alternative.Source)
 				input, release, err := inputs.acquire(workContext, alternative.Source, index)
 				if err != nil {
 					continue

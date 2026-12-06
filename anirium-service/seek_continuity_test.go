@@ -353,4 +353,3 @@ func TestActiveContinuousWindowBoundsKeepsTimelineStartAfterPrefixEviction(t *te
 		t.Fatalf("expected telemetry minRetainedStart=120, got %v", payload["minRetainedStart"])
 	}
 }
-

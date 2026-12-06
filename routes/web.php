@@ -71,6 +71,7 @@ Route::get('/api/entity/preferences', [TelemetryDeviceController::class, 'getEnt
 Route::post('/api/entity/comments', [TelemetryDeviceController::class, 'addDiscussionComment'])->name('entity.add_comment');
 Route::get('/api/entity/comments/{type}/{id}', [TelemetryDeviceController::class, 'getEntityDiscussions'])->name('entity.get_comments');
 Route::post('/api/account/settings', [TelemetryDeviceController::class, 'updateAccountSettings'])->name('account.settings');
+Route::post('/api/account/playback-profile', [TelemetryDeviceController::class, 'savePlaybackProfile'])->name('account.playback_profile');
 
 // Verificação de Idade (+18) & Filtro Adulto Seguro
 Route::get('/auth/google/verify-age', [AgeVerificationController::class, 'redirectToGoogle'])->name('age_verification.google.redirect');
@@ -138,6 +139,8 @@ Route::prefix('/api/watch-party')->middleware('throttle:180,1')->group(function 
     Route::post('/rooms/{code}/join', [WatchPartyController::class, 'join'])->name('watch_party.join');
     Route::get('/rooms/{code}', [WatchPartyController::class, 'state'])->name('watch_party.state');
     Route::post('/rooms/{code}/control', [WatchPartyController::class, 'control'])->name('watch_party.control');
+    Route::post('/rooms/{code}/force-start', [WatchPartyController::class, 'forceStart'])->name('watch_party.force_start');
+    Route::post('/rooms/{code}/moderate', [WatchPartyController::class, 'moderate'])->name('watch_party.moderate');
     Route::post('/rooms/{code}/ready', [WatchPartyController::class, 'reportBuffer'])->name('watch_party.ready');
     Route::match(['get', 'post'], '/rooms/{code}/peers', [WatchPartyController::class, 'peers'])->name('watch_party.peers');
     Route::post('/rooms/{code}/messages', [WatchPartyController::class, 'sendMessage'])->name('watch_party.messages');

@@ -5292,6 +5292,7 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                             iframe.contentWindow.postMessage({
                                 type: 'anirium:watch-party:sync',
                                 code: activeCode,
+                                mode: roomState.mode || 'party',
                                 status: isSyncHold ? 'paused' : status,
                                 isPlaying: isPlaying,
                                 positionSeconds: targetPos,
@@ -5460,6 +5461,23 @@ window.toggleEntityBookmark = async function(type, id, btnEl) {
                 if (msg.type === 'anirium:wp:playing') {
                     const stabEl = document.getElementById('wp-theater-stabilizing');
                     if (stabEl) { stabEl.classList.add('hidden'); stabEl.classList.remove('flex'); }
+                    return;
+                }
+                if (msg.type === 'anirium:player:prefs-changed' && msg.prefs && typeof msg.prefs === 'object') {
+                    const p = msg.prefs;
+                    const payload = {};
+                    if (msg.workId) payload.workId = String(msg.workId);
+                    if (typeof p.audioLang === 'string' && p.audioLang) payload.audioLang = p.audioLang;
+                    if (typeof p.subtitleLang === 'string' && p.subtitleLang) payload.subLang = p.subtitleLang;
+                    if (typeof p.subtitleMode === 'string' && p.subtitleMode) payload.subMode = p.subtitleMode;
+                    if (typeof p.quality === 'string' && p.quality) payload.quality = p.quality;
+                    if (Object.keys(payload).length > 0) {
+                        fetch('/api/account/playback-profile', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': csrf },
+                            body: JSON.stringify(payload),
+                        }).catch(() => {});
+                    }
                     return;
                 }
                 if (msg.type === 'anirium:wp:leader-control' && activeRoom?.isLeader && activeCode) {

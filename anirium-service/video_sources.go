@@ -70,6 +70,23 @@ func expandDownscaleQualities(existing []string) []string {
 	return orderedExistingQualities(combined)
 }
 
+// selectStartupQuality chooses the initial variant to transcode for fast startup.
+// Resolutions above 1080p (e.g. 4K/1440p) are kept available on-demand in the
+// manifest, while automatic startup caps at 1080p so CPU transcoding stays ahead
+// of real-time playback.
+func selectStartupQuality(available []string) string {
+	expanded := expandDownscaleQualities(available)
+	if len(expanded) == 0 {
+		return ""
+	}
+	for _, quality := range expanded {
+		if pixels := qualityPixels(quality); pixels > 0 && pixels <= 1080 {
+			return quality
+		}
+	}
+	return expanded[0]
+}
+
 // The encoder maps the first video stream. A lower-resolution stream cannot
 // contribute to a higher-quality variant simply because scaling is possible.
 func videoSupportsQuality(streams []ffprobeStream, quality string) bool {
@@ -124,6 +141,15 @@ func orderedSustainableVideoSources(sources []string, streams map[string][]ffpro
 		_, duration, timingValid := sourceTiming(formats[id])
 		rate := capacity.SwarmRates[hash]
 		if !valid || !timingValid || duration <= 0 || source.FileBytes <= 0 || rate.Samples < 3 || rate.BytesPerSecond <= 0 {
+			if valid {
+				if benchScore, hasBench := globalMagnetBenchmarks.Score(hash); hasBench {
+					if benchScore >= 65 {
+						class[id] = 0
+					} else if benchScore < 40 {
+						class[id] = 2
+					}
+				}
+			}
 			continue
 		}
 		class[id] = 2

@@ -32,6 +32,28 @@ func refreshAudioSelectionLocked() {
 	}
 }
 
+// Caller holds swarmMu. While unfrozen, refreshes full selection; once frozen,
+// never alters published track indices or sources, only appends newly discovered
+// languages (e.g. a late-probed multi-audio MKV adding "por").
+func appendLateAudioLanguagesLocked() {
+	if !audioSelectionFrozen {
+		refreshAudioSelectionLocked()
+		return
+	}
+	existing := make(map[string]bool, len(selectedAudioCandidates))
+	for _, c := range selectedAudioCandidates {
+		existing[c.Language] = true
+	}
+	discovered := selectConnectionAudioCandidates(audioCandidates(activeLinks, probedStreams), AudioPolicy{})
+	for _, c := range discovered {
+		if !existing[c.Language] {
+			existing[c.Language] = true
+			selectedAudioCandidates = append(selectedAudioCandidates, c)
+			currentMixAudios = append(currentMixAudios, c.Language)
+		}
+	}
+}
+
 // All language outputs are produced concurrently. The measured audio budget
 // belongs to the preparation, not independently to every language.
 func sharedAudioPolicy(policy AudioPolicy, tracks int) AudioPolicy {

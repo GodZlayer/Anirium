@@ -5,8 +5,10 @@ namespace App\Http\Controllers;
 use App\Models\User;
 use App\Support\CatalogPlaybackContext;
 use App\Support\CatalogUnavailable;
+use App\Support\PlaybackPreferenceProfile;
 use App\Support\RemoteAddonReference;
 use App\Support\ServiceSessionSnapshot;
+use App\Support\SiteLanguages;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -32,8 +34,20 @@ class ServiceSessionController extends Controller
             return response()->json(['reason' => 'catalog_context_unavailable'], 503, ['Cache-Control' => 'no-store']);
         }
 
+        $workPlaybackProfile = PlaybackPreferenceProfile::forWork(
+            $accountUser,
+            strtolower($input['workId']),
+            is_array($account['authorizedAddonIds'] ?? null) ? $account['authorizedAddonIds'] : []
+        );
+
         return $context
-            ? response()->json([...$context, 'accountId' => $account['accountId'], 'playerSessionId' => $account['playerSessionId']], 200, ['Cache-Control' => 'no-store'])
+            ? response()->json([
+                ...$context,
+                'accountId' => $account['accountId'],
+                'playerSessionId' => $account['playerSessionId'],
+                'siteLanguages' => SiteLanguages::all(),
+                'workPlaybackProfile' => $workPlaybackProfile,
+            ], 200, ['Cache-Control' => 'no-store'])
             : response()->json(['reason' => 'catalog_identity_invalid'], 404, ['Cache-Control' => 'no-store']);
     }
 
@@ -244,6 +258,8 @@ class ServiceSessionController extends Controller
                     'playerSessionId' => $claims['playerSessionId'],
                     'authorizedAddonIds' => $snapshot['authorizedAddonIds'] ?? ['player-pro'],
                     'installedAddons' => $snapshot['installedAddons'] ?? [],
+                    'accountPlaybackProfile' => $snapshot['accountPlaybackProfile'] ?? [],
+                    'siteLanguages' => SiteLanguages::all(),
                 ], 200, ['Cache-Control' => 'no-store']);
             }
 
@@ -316,11 +332,14 @@ class ServiceSessionController extends Controller
             ];
         }
 
+        $uniqueAuthorizedIds = array_values(array_unique($authorizedAddonIds));
+        $accountPlaybackProfile = PlaybackPreferenceProfile::forUser($user, $uniqueAuthorizedIds);
         $snapshotPayload = [
             'accountId' => (string) $user->id,
             'level' => $tier,
-            'authorizedAddonIds' => array_values(array_unique($authorizedAddonIds)),
+            'authorizedAddonIds' => $uniqueAuthorizedIds,
             'installedAddons' => $installedAddons,
+            'accountPlaybackProfile' => $accountPlaybackProfile,
         ];
         ServiceSessionSnapshot::put($accountId, $snapshotPayload);
 
@@ -331,6 +350,8 @@ class ServiceSessionController extends Controller
             'playerSessionId' => $claims['playerSessionId'],
             'authorizedAddonIds' => $snapshotPayload['authorizedAddonIds'],
             'installedAddons' => $snapshotPayload['installedAddons'],
+            'accountPlaybackProfile' => $snapshotPayload['accountPlaybackProfile'],
+            'siteLanguages' => SiteLanguages::all(),
         ], 200, ['Cache-Control' => 'no-store']);
     }
 
@@ -372,6 +393,10 @@ class ServiceSessionController extends Controller
             'episodeNumber' => ['nullable', 'integer', 'min:0', 'max:100000'],
             'positionSeconds' => ['nullable', 'integer', 'min:0', 'max:86400'],
             'diagnostics' => ['nullable', 'array'],
+            'playbackOutcome' => ['nullable', 'array'],
+            'playbackOutcome.addonId' => ['nullable', 'string', 'max:100'],
+            'playbackOutcome.audioLangs' => ['nullable', 'array', 'max:12'],
+            'playbackOutcome.startupMs' => ['nullable', 'integer', 'min:1', 'max:600000'],
         ]);
 
         $now = now();
@@ -419,6 +444,23 @@ class ServiceSessionController extends Controller
                         'updated_at',
                     ]
                 );
+
+                $outcome = $validated['playbackOutcome'] ?? null;
+                if (is_array($outcome) && ! empty($outcome['addonId'])) {
+                    $authorizedIds = DB::table('user_addons')
+                        ->where('user_id', $accountId)
+                        ->where('enabled', true)
+                        ->pluck('addon_id')
+                        ->all();
+                    PlaybackPreferenceProfile::recordAddonDelivery(
+                        $accountId,
+                        (string) $outcome['addonId'],
+                        is_array($outcome['audioLangs'] ?? null) ? $outcome['audioLangs'] : [],
+                        isset($outcome['startupMs']) ? (int) $outcome['startupMs'] : null,
+                        isset($validated['workId']) ? strtolower((string) $validated['workId']) : null,
+                        $authorizedIds
+                    );
+                }
             });
         } catch (Throwable $exception) {
             if (! ServiceSessionSnapshot::isSqliteBusy($exception)) {

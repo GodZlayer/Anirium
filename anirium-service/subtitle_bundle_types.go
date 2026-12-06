@@ -9,9 +9,14 @@ import (
 )
 
 type subtitleCue struct {
-	Start float64 `json:"start"`
-	End   float64 `json:"end"`
-	Text  string  `json:"text"`
+	Start float64  `json:"start"`
+	End   float64  `json:"end"`
+	Text  string   `json:"text"`
+	Zone  string   `json:"zone,omitempty"`
+	Role  string   `json:"role,omitempty"`
+	Line  *float64 `json:"line,omitempty"`
+	Pos   *float64 `json:"pos,omitempty"`
+	Align string   `json:"align,omitempty"`
 }
 type subtitlePart struct {
 	Start    float64       `json:"start"`

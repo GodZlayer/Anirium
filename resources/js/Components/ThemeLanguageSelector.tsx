@@ -1,21 +1,12 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Palette, ChevronDown } from "lucide-react";
 import { useDesignTheme } from "../context/ThemeContext";
-import { SupportedLanguage, THEME_PALETTES } from "../lib/designStrings";
+import { getSiteLanguages, SupportedLanguage, THEME_PALETTES } from "../lib/designStrings";
 import { FlagIcon } from "./FlagIcon";
-
-// Mapeamento de bandeiras canônicas e rótulos
-const LANGUAGE_CONFIG: Record<SupportedLanguage, { flag: string; label: string; nativeName: string }> = {
-  "pt-BR": { flag: "🇧🇷", label: "PT-BR", nativeName: "Português" },
-  "en-US": { flag: "🇺🇸", label: "EN-US", nativeName: "English" },
-  "ja-JP": { flag: "🇯🇵", label: "JA-JP", nativeName: "日本語" },
-  "es-ES": { flag: "🇪🇸", label: "ES-ES", nativeName: "Español" },
-  "fr-FR": { flag: "🇫🇷", label: "FR-FR", nativeName: "Français" },
-  "de-DE": { flag: "🇩🇪", label: "DE-DE", nativeName: "Deutsch" },
-};
 
 export function ThemeLanguageSelector() {
   const { currentThemeId, setThemeId, language, setLanguage, tokens, strings } = useDesignTheme();
+  const siteLanguages = getSiteLanguages();
 
   const [isLangOpen, setIsLangOpen] = useState(false);
   const [isThemeOpen, setIsThemeOpen] = useState(false);
@@ -37,7 +28,6 @@ export function ThemeLanguageSelector() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const currentFlag = LANGUAGE_CONFIG[language]?.flag || "🌐";
   const activePalette = THEME_PALETTES[currentThemeId] || THEME_PALETTES.black;
 
   return (
@@ -78,8 +68,8 @@ export function ThemeLanguageSelector() {
               borderColor: tokens.colors.borderDefault,
             }}
           >
-            {(Object.keys(LANGUAGE_CONFIG) as SupportedLanguage[]).map((langKey) => {
-              const item = LANGUAGE_CONFIG[langKey];
+            {siteLanguages.map((item) => {
+              const langKey = item.code as SupportedLanguage;
               const isSelected = language === langKey;
               return (
                 <button

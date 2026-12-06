@@ -48,9 +48,10 @@ func streamingReadahead(capacity transferCapacity, fileLength int64) int64 {
 }
 
 type seekableMediaInput struct {
-	name   string
-	length int64
-	open   func(context.Context) (io.ReadSeekCloser, error)
+	name         string
+	benchmarkKey string
+	length       int64
+	open         func(context.Context) (io.ReadSeekCloser, error)
 }
 
 // This private listener is for media workers, never the Player. Unpredictable
@@ -157,8 +158,8 @@ func (server *progressiveInputServer) serveHTTP(w http.ResponseWriter, r *http.R
 		reader: reader, length: input.length, now: time.Now,
 		observeRead: func(offset int64, bytes int, elapsed time.Duration, err error) {
 			canceled := r.Context().Err() != nil
-			if offset == 0 || canceled || elapsed >= 2*time.Second {
-				globalMagnetBenchmarks.RecordRead(input.name, elapsed, canceled || err != nil)
+			if input.benchmarkKey != "" && (offset == 0 || canceled || elapsed >= 2*time.Second) {
+				globalMagnetBenchmarks.RecordRead(input.benchmarkKey, elapsed, canceled || err != nil)
 			}
 			if elapsed < 2*time.Second {
 				return
@@ -443,14 +444,14 @@ func newProgressiveMediaInputCache(ctx context.Context) *mediaInputCache {
 				go dropRetainedHashes(dropHashes)
 			}
 			if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
-				go globalEpisodeStorage.recordPreferredMagnet(epKey, resolved.Magnet, video.DisplayPath())
+				go globalEpisodeStorage.recordEpisodeFile(epKey, resolved.Magnet, video.DisplayPath())
 			}
 		}
 		once.Do(func() { server, serverErr = newProgressiveInputServer(ctx) })
 		if serverErr != nil {
 			return "", serverErr
 		}
-		return server.register(source, seekableMediaInput{name: filepath.Base(video.DisplayPath()), length: video.Length(), open: func(request context.Context) (io.ReadSeekCloser, error) {
+		return server.register(source, seekableMediaInput{name: filepath.Base(video.DisplayPath()), benchmarkKey: resolved.Magnet, length: video.Length(), open: func(request context.Context) (io.ReadSeekCloser, error) {
 			reader := video.NewReader()
 			reader.SetContext(request)
 			reader.SetResponsive()

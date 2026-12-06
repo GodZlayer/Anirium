@@ -19,7 +19,7 @@ class InMemoryCatalogService
         $scope = $allowAdult ? 'adult' : 'safe';
         $normalizedLocale = app(LocaleResolver::class)->normalize($uiLocale) ?? 'en-US';
 
-        return Cache::remember("catalog:home:hero:3latest:canonical:v4:{$scope}:{$normalizedLocale}", 900, function () use ($allowAdult, $normalizedLocale) {
+        return Cache::remember("catalog:home:hero:3latest:canonical:v4:{$scope}:{$normalizedLocale}", 300, function () use ($allowAdult, $normalizedLocale) {
             $calendar = $this->getCalendarByDay($allowAdult);
             $daysOrder = ['sundays', 'mondays', 'tuesdays', 'wednesdays', 'thursdays', 'fridays', 'saturdays'];
             $currentDayIdx = (int) date('w');
@@ -210,6 +210,7 @@ class InMemoryCatalogService
                 }
             }
 
+            $dedupedByDay = [];
             foreach ($rows as $row) {
                 $cleanDay = strtolower(trim((string) ($row->airing_day ?? '')));
                 $dayKey = $dayMap[$cleanDay] ?? null;
@@ -220,18 +221,29 @@ class InMemoryCatalogService
                 $isAnime = strtolower((string) ($row->media ?? 'anime')) === 'anime';
                 $workId = (string) $row->id;
                 $episodeNum = max(1, (int) ($row->latest_episode_num ?? 1), (int) ($airedByClock[$workId] ?? 0));
+                $title = (string) ($row->title ?? 'Obra da Temporada');
+                $mediaType = $isAnime ? 'anime' : 'literature';
+                $dedupeKey = strtolower(preg_replace('/\s+/', ' ', trim($title)) ?? trim($title)).'|'.$mediaType;
 
-                $calendar[$dayKey][] = [
+                $entry = [
                     'id' => $workId,
-                    'title' => (string) ($row->title ?? 'Obra da Temporada'),
+                    'title' => $title,
                     'image' => $row->image_url ?: null,
                     'format' => strtoupper((string) ($row->format ?: ($isAnime ? 'TV' : 'MANGA'))),
-                    'media' => $isAnime ? 'anime' : 'literature',
+                    'media' => $mediaType,
                     'unit_label' => $isAnime ? 'Ep.' : 'Cap.',
                     'time' => $row->airing_time ?: 'TBA',
                     'episode' => $episodeNum,
                     'is_adult' => (bool) ($row->is_adult ?? false),
                 ];
+
+                if (! isset($dedupedByDay[$dayKey][$dedupeKey]) || $episodeNum > $dedupedByDay[$dayKey][$dedupeKey]['episode']) {
+                    $dedupedByDay[$dayKey][$dedupeKey] = $entry;
+                }
+            }
+
+            foreach ($dedupedByDay as $dayKey => $entries) {
+                $calendar[$dayKey] = array_values($entries);
             }
 
             foreach ($calendar as $key => &$dayItems) {

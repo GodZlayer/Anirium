@@ -26,8 +26,13 @@ fi
 # Inicia o daemon de tarefas agendadas (Cron do Laravel a cada minuto)
 crond -b -l 8
 
-# Inicia o servidor WebSocket (Laravel Reverb) na porta interna 8081
-su -s /bin/sh www-data -c 'cd /var/www/html && /usr/local/bin/php artisan reverb:start --host=0.0.0.0 --port=8081 >> /var/www/html/storage/logs/reverb.log 2>&1' &
+# Inicia o servidor WebSocket (Laravel Reverb) na porta interna 8081 com auto-restart
+(
+    while true; do
+        su -s /bin/sh www-data -c 'cd /var/www/html && /usr/local/bin/php artisan reverb:start --host=0.0.0.0 --port=8081 >> /var/www/html/storage/logs/reverb.log 2>&1' || true
+        sleep 2
+    done
+) &
 reverb_pid=$!
 
 php-fpm -F &

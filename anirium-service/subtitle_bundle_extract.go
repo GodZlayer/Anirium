@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -54,7 +56,11 @@ func extractSubtitleSpan(ctx context.Context, cache *mediaInputCache, source str
 	// -vn -an skip decoding video/audio streams while demuxing subtitle packets.
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-ss", fmt.Sprintf("%.3f", start), "-t", fmt.Sprintf("%.3f", span), "-i", path, "-vn", "-an"}
 	for _, track := range tracks {
-		args = append(args, "-map", fmt.Sprintf("0:%d", track.StreamIndex), "-to", fmt.Sprintf("%.3f", start+span), "-c:s", "webvtt", "-f", "webvtt", filepath.Join(dir, fmt.Sprintf("%d.vtt", track.StreamIndex)))
+		if track.CodecName == "ass" || track.CodecName == "ssa" {
+			args = append(args, "-map", fmt.Sprintf("0:%d", track.StreamIndex), "-to", fmt.Sprintf("%.3f", start+span), "-c:s", "ass", "-f", "ass", filepath.Join(dir, fmt.Sprintf("%d.ass", track.StreamIndex)))
+		} else {
+			args = append(args, "-map", fmt.Sprintf("0:%d", track.StreamIndex), "-to", fmt.Sprintf("%.3f", start+span), "-c:s", "webvtt", "-f", "webvtt", filepath.Join(dir, fmt.Sprintf("%d.vtt", track.StreamIndex)))
+		}
 	}
 	if len(tracks) == 0 {
 		return result
@@ -67,6 +73,23 @@ func extractSubtitleSpan(ctx context.Context, cache *mediaInputCache, source str
 		return result
 	}
 	for _, track := range tracks {
+		if track.CodecName == "ass" || track.CodecName == "ssa" {
+			assPath := filepath.Join(dir, fmt.Sprintf("%d.ass", track.StreamIndex))
+			info, statErr := os.Stat(assPath)
+			if statErr != nil || info.Size() > 1<<20 {
+				continue
+			}
+			rawASS, readErr := os.ReadFile(assPath)
+			if readErr != nil {
+				continue
+			}
+			if converted, ok := convertASSToEnrichedWebVTT(string(rawASS), track.Forced); ok {
+				if normalized, normErr := normalizeWebVTTWindow(converted, start, span); normErr == nil {
+					result[track.StreamIndex] = normalized
+				}
+			}
+			continue
+		}
 		path := filepath.Join(dir, fmt.Sprintf("%d.vtt", track.StreamIndex))
 		info, err := os.Stat(path)
 		if err != nil || info.Size() > 512<<10 {
@@ -112,7 +135,55 @@ func parseBundleCues(vtt string, offset float64) ([]subtitleCue, error) {
 				if len(cues) >= 100000 {
 					return nil, fmt.Errorf("subtitle cue limit exceeded")
 				}
-				cues = append(cues, subtitleCue{float64(a)/1000 + offset, float64(z)/1000 + offset, text})
+				var linePtr, posPtr *float64
+				align := ""
+				zone := ""
+				role := ""
+				for _, setting := range endFields[1:] {
+					if strings.HasPrefix(setting, "line:") {
+						rawVal := strings.TrimSuffix(strings.TrimPrefix(setting, "line:"), "%")
+						if v, err := strconv.ParseFloat(rawVal, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+							if strings.HasSuffix(setting, "%") {
+								clamped := clampPercent(v)
+								linePtr = &clamped
+							} else if v >= 0 && v <= 20 {
+								topPct := clampPercent(v * 5.0)
+								linePtr = &topPct
+							}
+						}
+					} else if strings.HasPrefix(setting, "position:") {
+						rawVal := strings.TrimSuffix(strings.TrimPrefix(setting, "position:"), "%")
+						if v, err := strconv.ParseFloat(rawVal, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+							clamped := clampPercent(v)
+							posPtr = &clamped
+						}
+					} else if strings.HasPrefix(setting, "align:") {
+						align = strings.TrimPrefix(setting, "align:")
+					}
+				}
+				if strings.Contains(text, "<c.complementary>") {
+					role = "complementary"
+					text = strings.ReplaceAll(text, "<c.complementary>", "")
+					text = strings.ReplaceAll(text, "</c>", "")
+					text = strings.TrimSpace(text)
+				}
+				if linePtr != nil && posPtr != nil {
+					zone = "pos"
+				} else if linePtr != nil && *linePtr <= 30.0 {
+					zone = "top"
+				}
+				if text != "" {
+					cues = append(cues, subtitleCue{
+						Start: float64(a)/1000 + offset,
+						End:   float64(z)/1000 + offset,
+						Text:  text,
+						Zone:  zone,
+						Role:  role,
+						Line:  linePtr,
+						Pos:   posPtr,
+						Align: align,
+					})
+				}
 			}
 			break
 		}

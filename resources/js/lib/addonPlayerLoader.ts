@@ -8,6 +8,7 @@ import React from "react";
 import * as ReactDOM from "react-dom";
 import { AniriumAddonManifest, AniriumPlayerPlugin, AniriumPlayerProps } from "./addonTypes";
 import { addonRegistry } from "./addonRegistry";
+import { getSiteLanguages, SiteLanguageInfo } from "./designStrings";
 
 // Interface exposta globalmente para qualquer script externo se auto-registrar
 declare global {
@@ -15,6 +16,8 @@ declare global {
     __ANIRIUM_HOST_RUNTIME__?: {
       React: typeof React;
       ReactDOM: typeof ReactDOM;
+      getSiteLanguages?: () => SiteLanguageInfo[];
+      getActiveLanguage?: () => string;
     };
     __ANIRIUM_REGISTER_RENDERER__?: (
       addonId: string,
@@ -27,7 +30,16 @@ declare global {
 // Inicializa a ponte global e o runtime compartilhado de React uma única vez
 if (typeof window !== "undefined") {
   if (!window.__ANIRIUM_HOST_RUNTIME__) {
-    window.__ANIRIUM_HOST_RUNTIME__ = { React, ReactDOM };
+    window.__ANIRIUM_HOST_RUNTIME__ = {
+      React,
+      ReactDOM,
+      getSiteLanguages,
+      getActiveLanguage: () => window.localStorage.getItem("anirium_lang") || document.documentElement.lang || "pt-BR",
+    };
+  } else {
+    window.__ANIRIUM_HOST_RUNTIME__.getSiteLanguages = getSiteLanguages;
+    window.__ANIRIUM_HOST_RUNTIME__.getActiveLanguage = () =>
+      window.localStorage.getItem("anirium_lang") || document.documentElement.lang || "pt-BR";
   }
 
   if (!window.__ANIRIUM_LOADED_SCRIPTS__) {

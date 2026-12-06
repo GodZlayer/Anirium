@@ -4,6 +4,7 @@ import { planRegistryWrites, registryMedia } from "./sql-registry-plan.mjs";
 import { yieldBetweenBatches } from "./sql-registry-connection.mjs";
 
 export function writeSqlRegistry(db, registry) {
+  db.exec("PRAGMA busy_timeout = 30000;");
   const previous=readSqlRegistry(db);
   assertRegistryPreserved(previous,registry);
   const plan=planRegistryWrites(db,previous,registry);

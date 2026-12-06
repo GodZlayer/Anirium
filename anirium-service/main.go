@@ -23,8 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
 	"syscall"
+	"testing"
 	"time"
 	"unsafe"
 
@@ -170,8 +170,11 @@ type ffprobeStream struct {
 	StartTime   string `json:"start_time"`
 	Duration    string `json:"duration"`
 	Disposition struct {
-		Comment     int `json:"comment"`
-		AttachedPic int `json:"attached_pic"`
+		Comment         int `json:"comment"`
+		AttachedPic     int `json:"attached_pic"`
+		Forced          int `json:"forced"`
+		Default         int `json:"default"`
+		HearingImpaired int `json:"hearing_impaired"`
 	} `json:"disposition"`
 	Tags struct {
 		Language string `json:"language"`
@@ -298,6 +301,12 @@ type ProviderSearchResult struct {
 	AudioLangHint   string `json:"-"`
 }
 
+type SiteLanguageSpec struct {
+	Code            string `json:"code"`
+	Label           string `json:"label,omitempty"`
+	TranslatedTitle string `json:"translatedTitle,omitempty"`
+}
+
 type PlaybackPrepareRequest struct {
 	WorkID                 string                  `json:"workId,omitempty"`
 	EpisodeID              string                  `json:"episodeId,omitempty"`
@@ -324,36 +333,40 @@ type PlaybackPrepareRequest struct {
 	Season                 int                     `json:"season"`
 	Episode                int                     `json:"episode"`
 	AbsoluteEpisode        int                     `json:"absoluteEpisode,omitempty"`
+	SiteLanguages          []SiteLanguageSpec      `json:"siteLanguages,omitempty"`
+	ActiveLocale           string                  `json:"activeLocale,omitempty"`
+	AccountPlaybackProfile AccountPlaybackProfile  `json:"-"`
+	WorkPlaybackProfile    WorkPlaybackProfile     `json:"-"`
 }
 
 // Telemetria do Swarm P2P e Mix de Conteúdo do Player Pro Multi-Usuário Local
 var (
-	swarmMu                  sync.RWMutex
-	torrentClient            *torrent.Client
-	currentActiveTor         *torrent.Torrent
-	currentActiveTitle       string           = "Aguardando reprodução no Player Pro..."
-	currentMixDuration       string           = "Compatível"
-	currentMixQualities      []string         = []string{}
-	currentMixAudios         []string         = []string{}
-	currentMixSubs           []string         = []string{}
-	activeLinks              []string                                           // Magnet/stream URLs ativos no mix
-	activeSessions                            = make(map[string]*StreamSession) // Sessões ativas por IP / stream
+	swarmMu                   sync.RWMutex
+	torrentClient             *torrent.Client
+	currentActiveTor          *torrent.Torrent
+	currentActiveTitle        string           = "Aguardando reprodução no Player Pro..."
+	currentMixDuration        string           = "Compatível"
+	currentMixQualities       []string         = []string{}
+	currentMixAudios          []string         = []string{}
+	currentMixSubs            []string         = []string{}
+	activeLinks               []string                                           // Magnet/stream URLs ativos no mix
+	activeSessions                             = make(map[string]*StreamSession) // Sessões ativas por IP / stream
 	connectedPeers            int              = 0
 	cachedActiveTorrentSwarms int              = 0
 	uploadRateStr             string           = "0.0 KB/s"
-	torrentUploadRateLimiter                  = rate.NewLimiter(rate.Limit(uploadBytesPerPlayerPerSec), uploadBurstPerPlayerBytes)
-	downloadRateStr          string           = "0.0 KB/s"
-	totalDownloadedStr       string           = "0.0 MB"
-	totalUploadedStr         string           = "0.0 MB"
-	fairnessLimitStr         string           = "Ativo (Fair Share P2P)"
-	lastBytesWritten         int64            = 0
-	lastBytesRead            int64            = 0
-	observedTransferCapacity transferCapacity // protected by swarmMu
-	lastStatsCheck           time.Time
-	variantMu                sync.RWMutex
-	variantRuntimes          = make(map[string]*variantRuntime)
-	providerMu               sync.RWMutex
-	providerServers          []ProviderServer
+	torrentUploadRateLimiter                   = rate.NewLimiter(rate.Limit(uploadBytesPerPlayerPerSec), uploadBurstPerPlayerBytes)
+	downloadRateStr           string           = "0.0 KB/s"
+	totalDownloadedStr        string           = "0.0 MB"
+	totalUploadedStr          string           = "0.0 MB"
+	fairnessLimitStr          string           = "Ativo (Fair Share P2P)"
+	lastBytesWritten          int64            = 0
+	lastBytesRead             int64            = 0
+	observedTransferCapacity  transferCapacity // protected by swarmMu
+	lastStatsCheck            time.Time
+	variantMu                 sync.RWMutex
+	variantRuntimes           = make(map[string]*variantRuntime)
+	providerMu                sync.RWMutex
+	providerServers           []ProviderServer
 )
 
 const (
@@ -1442,13 +1455,15 @@ func loadProviderServers() {
 }
 
 type serviceAuthorization struct {
-	PlayerSessionID    string         `json:"playerSessionId"`
-	InstalledAddons    []accountAddon `json:"installedAddons"`
-	AccountID          string         `json:"accountId"`
-	Status             string         `json:"status"`
-	Level              int            `json:"level"`
-	AuthorizedAddonIDs []string       `json:"authorizedAddonIds"`
-	Reason             string         `json:"reason"`
+	PlayerSessionID    string             `json:"playerSessionId"`
+	InstalledAddons    []accountAddon     `json:"installedAddons"`
+	AccountID          string             `json:"accountId"`
+	Status             string             `json:"status"`
+	Level              int                `json:"level"`
+	AuthorizedAddonIDs     []string               `json:"authorizedAddonIds"`
+	AccountPlaybackProfile AccountPlaybackProfile `json:"accountPlaybackProfile,omitempty"`
+	SiteLanguages          []SiteLanguageSpec     `json:"siteLanguages,omitempty"`
+	Reason             string             `json:"reason"`
 }
 
 // Safe authorization rejection exposed to the Player. Core-provided reasons

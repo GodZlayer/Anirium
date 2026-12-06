@@ -72,7 +72,17 @@ func playbackBufferSnapshot(position float64, audio, subtitle string) (preparedP
 		return preparedPlaybackBuffer{}, false
 	}
 	result.Coverage.VideoAhead = preparedPlaybackAhead(videoIntervals, position)
+	if currentPlaybackWindow.Quality != "" {
+		if cachedVideoAhead := preparedPlaybackAhead(trackBufferIntervals(playbackGeneration, "video", currentPlaybackWindow.Quality), position); cachedVideoAhead > result.Coverage.VideoAhead {
+			result.Coverage.VideoAhead = cachedVideoAhead
+		}
+	}
 	result.Coverage.AudioAhead = preparedPlaybackAhead(audioIntervals, position)
+	if audio != "" {
+		if cachedAudioAhead := preparedPlaybackAhead(trackBufferIntervals(playbackGeneration, "audio", audio), position); cachedAudioAhead > result.Coverage.AudioAhead {
+			result.Coverage.AudioAhead = cachedAudioAhead
+		}
+	}
 	if bundle := playbackInputs.existingBundle(); bundle != nil {
 		result.Coverage.SubtitleAhead, result.Coverage.SubtitleRequired = bundle.aheadForSource(position, currentPlaybackWindow.SubtitleSource)
 		result.SubtitleUnverified = subtitle != ""

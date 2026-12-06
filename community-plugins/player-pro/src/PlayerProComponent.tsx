@@ -438,6 +438,23 @@ export default function PlayerProComponent({
           token: sessionData.token,
           deviceId,
           ...preparationQuery,
+          ...(() => {
+            const hostRuntime = typeof window !== "undefined" ? (window as any).__ANIRIUM_HOST_RUNTIME__ : undefined;
+            const siteLanguages = typeof hostRuntime?.getSiteLanguages === "function"
+              ? hostRuntime.getSiteLanguages().map((item: { code?: string; label?: string; translatedTitle?: string }) => ({
+                  code: String(item?.code || "").trim(),
+                  label: String(item?.label || "").trim(),
+                  translatedTitle: String(item?.translatedTitle || "").trim(),
+                })).filter((item: { code: string }) => item.code.length > 0)
+              : undefined;
+            const activeLocale = typeof hostRuntime?.getActiveLanguage === "function"
+              ? String(hostRuntime.getActiveLanguage() || "").trim()
+              : (typeof document !== "undefined" ? document.documentElement.lang : "");
+            return {
+              ...(siteLanguages && siteLanguages.length > 0 ? { siteLanguages } : {}),
+              ...(activeLocale ? { activeLocale } : {}),
+            };
+          })(),
         }),
       });
       const data = await prepared.json();
@@ -1242,24 +1259,18 @@ export default function PlayerProComponent({
     const seekPending = Boolean(windowRequestRef.current || windowTargetRef.current || videoRef.current.seeking);
     const skipOp = serviceManifest?.skipTimes?.op;
     const skipEd = serviceManifest?.skipTimes?.ed;
-    if (!introEvaluatedRef.current && preferenceSnapshotRef.current?.autoSkipIntro && !customMediaSrc && playbackIntentRef.current) {
-      if (skipOp) {
+    const wpLockedNow = typeof window !== "undefined" && (window.location.search.includes("wpLocked=1") || document.body.classList.contains("wp-room-locked"));
+    if (!wpLockedNow && !introEvaluatedRef.current && preferenceSnapshotRef.current?.autoSkipIntro && !customMediaSrc && playbackIntentRef.current) {
+      if (skipOp && !(skipOp as { sceneActive?: boolean }).sceneActive) {
         if (shouldSkipInterval(true, skipOp, curr, seekPending)) {
           introEvaluatedRef.current = true;
           seekTo(Math.min(skipOp.end, dur > 1 ? dur - 1 : skipOp.end));
           triggerAutomationToast("Abertura pulada");
           return;
         }
-      } else if (curr >= 5) {
-        introEvaluatedRef.current = true;
-      } else if (shouldSkipIntro(true, curr, dur, seekPending)) {
-        introEvaluatedRef.current = true;
-        seekTo(85);
-        triggerAutomationToast("Abertura pulada");
-        return;
       }
     }
-    if (!endingEvaluatedRef.current && preferenceSnapshotRef.current?.autoSkipEnding && !customMediaSrc && playbackIntentRef.current && skipEd) {
+    if (!wpLockedNow && !endingEvaluatedRef.current && preferenceSnapshotRef.current?.autoSkipEnding && !customMediaSrc && playbackIntentRef.current && skipEd && !(skipEd as { sceneActive?: boolean }).sceneActive) {
       if (shouldSkipInterval(true, skipEd, curr, seekPending)) {
         endingEvaluatedRef.current = true;
         const next = catalogIdentity ? (nextCatalogEpisode ? { episode: nextCatalogEpisode.number, season: currentSeasonIdx } : null) : nextKnownEpisode(seasonsList.map(season => season.episodes), currentSeasonIdx, currentEp);

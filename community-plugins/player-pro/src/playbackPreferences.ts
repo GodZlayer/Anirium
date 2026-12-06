@@ -1,5 +1,20 @@
-const aliases: Record<string,string> = { 'Japonês (Original)':'jpn','Português (Brasil)':'por',English:'eng',ja:'jpn',jpn:'jpn',pt:'por','pt-BR':'por',por:'por',en:'eng',eng:'eng' };
-function matching(available:string[], preference?:string){const wanted=preference ? aliases[preference] : undefined;return wanted ? available.find(item=>(aliases[item] ?? item)===wanted) : undefined;}
+const aliases: Record<string,string> = {
+  'japonês (original)':'jpn','português (brasil)':'por',português:'por',english:'eng',español:'spa',français:'fra',deutsch:'deu',italiano:'ita',
+  ja:'jpn',jpn:'jpn',pt:'por','pt-br':'por','pt-pt':'por',por:'por',pob:'por',en:'eng','en-us':'eng','en-gb':'eng',eng:'eng',
+  es:'spa','es-es':'spa','es-419':'spa',spa:'spa',fr:'fra','fr-fr':'fra',fra:'fra',fre:'fra',de:'deu','de-de':'deu',deu:'deu',ger:'deu',
+  it:'ita','it-it':'ita',ita:'ita',ru:'rus',rus:'rus',ko:'kor',kor:'kor',zh:'zho','zh-cn':'zho','zh-tw':'zho',zho:'zho',chi:'zho',
+  ar:'ara',ara:'ara',hi:'hin',hin:'hin',tr:'tur',tur:'tur',nl:'nld',nld:'nld',dut:'nld',pl:'pol',pol:'pol',uk:'ukr',ukr:'ukr',
+  th:'tha',tha:'tha',vi:'vie',vie:'vie',id:'ind',ind:'ind',cs:'ces',ces:'ces',cze:'ces',sv:'swe',swe:'swe',da:'dan',dan:'dan',
+  fi:'fin',fin:'fin',no:'nor',nb:'nor',nor:'nor',el:'ell',ell:'ell',gre:'ell',he:'heb',heb:'heb',hu:'hun',hun:'hun',ro:'ron',ron:'ron',rum:'ron',
+};
+function canonicalPrefLang(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim().toLowerCase();
+  if (aliases[trimmed]) return aliases[trimmed];
+  const base = trimmed.split(/[-_]/)[0];
+  return aliases[base] ?? base;
+}
+function matching(available:string[], preference?:string){const wanted=canonicalPrefLang(preference);return wanted ? available.find(item=>canonicalPrefLang(item)===wanted) : undefined;}
 export function preferredAudio(available:string[], preference?:string){return matching(available,preference) ?? matching(available,'jpn') ?? available[0] ?? '';}
 export function preferredSubtitle(available:string[], preference?:string){
  if(preference==='Desativado')return 'Desativado';

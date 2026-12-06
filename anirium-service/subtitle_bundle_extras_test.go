@@ -61,10 +61,10 @@ func TestSubtitleBundleDownloadsExternalsOnceWithTwoWorkers(t *testing.T) {
 
 func TestSubtitleExtrasPrioritizesPortugueseBeforeOtherLanguages(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		order    []string
-		active   atomic.Int32
-		maximum  atomic.Int32
+		mu      sync.Mutex
+		order   []string
+		active  atomic.Int32
+		maximum atomic.Int32
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := active.Add(1)

@@ -39,7 +39,7 @@ class CatalogExportPublicDbCommand extends Command
         $pdo = new PDO('sqlite:'.$tmpSqlite, options: [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ]);
-        $pdo->exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;');
+        $pdo->exec('PRAGMA busy_timeout = 15000; PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;');
 
         $pdo->exec(<<<'SQL'
 CREATE TABLE works (

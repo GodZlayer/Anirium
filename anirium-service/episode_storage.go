@@ -429,6 +429,40 @@ func (m *episodeStorageManager) recordExternalSubtitles(episodeKey string, subs 
 	m.saveIndexLocked()
 }
 
+// recordEpisodeFile remembers the matched file path for a torrent hash without
+// promoting an unplayed/probed magnet into PreferredMagnets.
+func (m *episodeStorageManager) recordEpisodeFile(episodeKey, magnet, filePath string) {
+	episodeKey = strings.TrimSpace(episodeKey)
+	magnet = strings.TrimSpace(magnet)
+	filePath = strings.TrimSpace(filePath)
+	if episodeKey == "" || magnet == "" || filePath == "" {
+		return
+	}
+	key := magnetStorageKey(magnet)
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rootDir == "" {
+		return
+	}
+	entry, ok := m.entries[episodeKey]
+	if !ok || entry == nil || entry.RelDir == "" {
+		return
+	}
+	if entry.PreferredFiles == nil {
+		entry.PreferredFiles = map[string]string{}
+	}
+	if entry.PreferredFiles[key] == filePath {
+		return
+	}
+	entry.PreferredFiles[key] = filePath
+	entry.LastAccessedAt = time.Now().UTC()
+	m.saveEpisodeGuideLocked(filepath.Join(m.rootDir, entry.RelDir), entry)
+	m.saveIndexLocked()
+}
+
 func (m *episodeStorageManager) recordPreferredMagnet(episodeKey, magnet, filePath string) {
 	episodeKey = strings.TrimSpace(episodeKey)
 	magnet = strings.TrimSpace(magnet)

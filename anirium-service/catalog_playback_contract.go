@@ -32,6 +32,7 @@ type corePlaybackContext struct {
 	AbsoluteEpisode int                        `json:"absoluteEpisode,omitempty"`
 	Season          int                        `json:"season"`
 	EpisodeCount    int                        `json:"episodeCount"`
+	SiteLanguages   []SiteLanguageSpec         `json:"siteLanguages,omitempty"`
 	Format          string                     `json:"format"`
 	References      []catalogExternalReference `json:"references"`
 }

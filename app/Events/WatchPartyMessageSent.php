@@ -3,6 +3,7 @@
 namespace App\Events;
 
 use Illuminate\Broadcasting\InteractsWithSockets;
+use Illuminate\Broadcasting\PresenceChannel;
 use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
 use Illuminate\Foundation\Events\Dispatchable;
@@ -22,13 +23,16 @@ class WatchPartyMessageSent implements ShouldBroadcastNow
 
     public function broadcastOn(): array
     {
+        $code = strtoupper($this->code);
+
         return [
-            new PrivateChannel('watch-party.'.strtoupper($this->code)),
+            new PresenceChannel('watch-party.'.$code),
+            new PrivateChannel('watch-party.'.$code),
         ];
     }
 
     public function broadcastAs(): string
     {
-        return 'chat.message';
+        return 'room.message';
     }
 }

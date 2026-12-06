@@ -720,9 +720,26 @@ class WatchPartyController extends Controller
                 $targetPos = (float) ($validated['positionSeconds'] ?? $currentPos);
                 $updates['playback_position_seconds'] = $targetPos;
                 $updates['live_edge_seconds'] = max((float) $room->live_edge_seconds, $targetPos);
-                $updates['phase'] = 'playing';
-                $updates['sync_lock_until'] = null;
-                $updates['sync_overtime_until'] = null;
+                $jumpDistance = abs($targetPos - $currentPos);
+                $activeMembers = DB::table('watch_party_members')
+                    ->where('room_id', $room->id)
+                    ->whereNull('banned_at')
+                    ->where('last_seen_at', '>=', $now->copy()->subSeconds(45))
+                    ->count();
+                if ($jumpDistance >= 15.0 && $activeMembers >= 2 && $room->mode !== 'live_launch') {
+                    $updates['phase'] = 'stabilizing';
+                    $updates['sync_lock_until'] = $now->copy()->addSeconds(4);
+                    $updates['sync_overtime_until'] = null;
+                    DB::table('watch_party_members')->where('room_id', $room->id)->update([
+                        'buffered_seconds' => 0,
+                        'is_ready' => false,
+                        'updated_at' => $now,
+                    ]);
+                } else {
+                    $updates['phase'] = 'playing';
+                    $updates['sync_lock_until'] = null;
+                    $updates['sync_overtime_until'] = null;
+                }
                 break;
 
             case 'change_episode':

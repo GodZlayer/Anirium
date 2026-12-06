@@ -20,8 +20,14 @@ var fastPublicTrackers = [][]string{
 // Serialize opening against generation cancellation under swarmMu. Do not
 // call this while holding swarmMu; AddMagnet does not wait for metadata.
 func addPlaybackTorrent(ctx context.Context, client *torrent.Client, magnet string) (*torrent.Torrent, error) {
+	if !waitTorrentClientReady(ctx) {
+		return nil, ctx.Err()
+	}
 	swarmMu.RLock()
 	defer swarmMu.RUnlock()
+	if client == nil {
+		client = torrentClient
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

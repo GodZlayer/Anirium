@@ -845,3 +845,54 @@ export function getLocalizedSynopsis(anime: any, lang: SupportedLanguage): strin
   return anime.synopsis || genericFallback[lang] || genericFallback["en-US"];
 }
 
+export interface SiteLanguageInfo {
+  code: string;
+  label: string;
+  nativeName: string;
+  translatedTitle: string;
+}
+
+const KNOWN_SITE_LANGUAGE_META: Record<string, { nativeName: string; translatedSuffix: string }> = {
+  "pt-BR": { nativeName: "Português", translatedSuffix: "Traduzida" },
+  "en-US": { nativeName: "English", translatedSuffix: "Translated" },
+  "ja-JP": { nativeName: "日本語", translatedSuffix: "翻訳" },
+  "es-ES": { nativeName: "Español", translatedSuffix: "Traducida" },
+  "fr-FR": { nativeName: "Français", translatedSuffix: "Traduite" },
+  "de-DE": { nativeName: "Deutsch", translatedSuffix: "Übersetzt" },
+};
+
+function resolveDynamicNativeName(code: string): string {
+  const known = KNOWN_SITE_LANGUAGE_META[code];
+  if (known) return known.nativeName;
+  try {
+    if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+      const display = new Intl.DisplayNames([code], { type: "language" }).of(code);
+      if (display && display.trim()) {
+        const trimmed = display.trim();
+        return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+      }
+    }
+  } catch {
+    // Fallback to uppercase BCP-47 code when Intl.DisplayNames does not recognize the tag.
+  }
+  return code.toUpperCase();
+}
+
+/**
+ * Dynamically derives all supported site languages from I18N_DICTIONARY keys.
+ * Adding a new locale entry to I18N_DICTIONARY automatically exposes it to the
+ * language selector, Player Pro, and anirium-service subtitle translation.
+ */
+export function getSiteLanguages(): SiteLanguageInfo[] {
+  return Object.keys(I18N_DICTIONARY).map((code) => {
+    const nativeName = resolveDynamicNativeName(code);
+    const suffix = KNOWN_SITE_LANGUAGE_META[code]?.translatedSuffix || "Auto";
+    return {
+      code,
+      label: code.toUpperCase(),
+      nativeName,
+      translatedTitle: `${nativeName} (${suffix})`,
+    };
+  });
+}
+

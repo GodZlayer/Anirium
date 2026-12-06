@@ -157,8 +157,9 @@ func handlePlaybackSession(w http.ResponseWriter, r *http.Request) {
 		if accepted && command.Action == "seek" {
 			cancelPlaybackWindowLocked()
 		}
+		needsWindow := accepted && (command.Action == "seek" || (command.Action == "choices" && (currentPlaybackWindow == nil || currentPlaybackWindow.Quality != command.Quality || currentPlaybackWindow.Audio != currentPlaybackSession.Audio)))
 		swarmMu.Unlock()
-		if accepted && command.Action != "transport" && command.Action != "progress" {
+		if needsWindow {
 			accepted = requestPlaybackWindow(command.Quality, math.Floor(command.Position/4)*4)
 		}
 		if !accepted {

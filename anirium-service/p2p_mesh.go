@@ -27,13 +27,13 @@ type meshMessage struct {
 	SubLinks     []ProviderSubtitle `json:"subLinks,omitempty"`
 	Peers        []string           `json:"peers,omitempty"`
 	RoomID       string             `json:"room,omitempty"`
-	Author       string     `json:"author,omitempty"`
-	MsgID        string     `json:"mid,omitempty"`
-	Text         string     `json:"text,omitempty"`
-	Position     float64    `json:"pos,omitempty"`
-	Playing      bool       `json:"playing,omitempty"`
-	PlaybackRate float64    `json:"rate,omitempty"`
-	SentAtMs     int64      `json:"ts,omitempty"`
+	Author       string             `json:"author,omitempty"`
+	MsgID        string             `json:"mid,omitempty"`
+	Text         string             `json:"text,omitempty"`
+	Position     float64            `json:"pos,omitempty"`
+	Playing      bool               `json:"playing,omitempty"`
+	PlaybackRate float64            `json:"rate,omitempty"`
+	SentAtMs     int64              `json:"ts,omitempty"`
 }
 
 type aniriumMeshHub struct {

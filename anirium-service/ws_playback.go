@@ -66,7 +66,24 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	}
 	input.AuthorizedAddonIDs = authorization.AuthorizedAddonIDs
 	input.AccountProviderServers = accountProviderServers(authorization)
+	input.AccountPlaybackProfile = authorization.AccountPlaybackProfile
 	input.ManifestSnapshots = newProviderSnapshotStore()
+	if len(authorization.SiteLanguages) > 0 {
+		if sanitized, err := sanitizeSiteLanguages(authorization.SiteLanguages); err == nil && len(sanitized) > 0 {
+			swarmMu.Lock()
+			currentSiteLanguages = sanitized
+			swarmMu.Unlock()
+		}
+	} else if len(input.SiteLanguages) > 0 {
+		swarmMu.Lock()
+		currentSiteLanguages = append([]SiteLanguageSpec(nil), input.SiteLanguages...)
+		swarmMu.Unlock()
+	}
+	if input.ActiveLocale != "" {
+		swarmMu.Lock()
+		currentActiveLocale = input.ActiveLocale
+		swarmMu.Unlock()
+	}
 	preparePlaybackMu.Lock()
 	defer preparePlaybackMu.Unlock()
 	if playbackShuttingDown {
@@ -87,8 +104,7 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	epKey := resolveEpisodeCacheKey(input)
 	if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
 		swarmMu.RLock()
-		canReuse := playbackContext != nil && playbackContext.Err() == nil && len(activeLinks) > 0 && (
-			(input.CatalogIdentity.EpisodeID != "" && input.CatalogIdentity.EpisodeID == currentCatalogIdentity.EpisodeID) ||
+		canReuse := playbackContext != nil && playbackContext.Err() == nil && len(activeLinks) > 0 && ((input.CatalogIdentity.EpisodeID != "" && input.CatalogIdentity.EpisodeID == currentCatalogIdentity.EpisodeID) ||
 			(input.CatalogIdentity.WorkID != "" && input.CatalogIdentity.WorkID == currentCatalogIdentity.WorkID && input.Episode == requestedEpisode.Episode && input.Season == requestedEpisode.Season) ||
 			(epKey != "" && currentEpisodeKey != "" && epKey == currentEpisodeKey))
 		existingGen := playbackGeneration
@@ -283,7 +299,23 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	usedCachedMagnets := len(cachedMagnets) > 0
 	if len(magnets) == 0 {
 		var audioHints map[string]string
-		magnets, audioHints = pooledPlaybackSources(results)
+		var prov map[string]magnetProvenance
+		magnets, audioHints, prov = pooledPlaybackSourcesWithProvenance(results)
+		targetAudio := input.WorkPlaybackProfile.AudioLang
+		if targetAudio == "" {
+			targetAudio = input.AccountPlaybackProfile.PrimaryAudioLang
+		}
+		targetSub := input.WorkPlaybackProfile.SubLang
+		if targetSub == "" {
+			targetSub = input.AccountPlaybackProfile.PrimarySubLang
+		}
+		workKey := input.CatalogIdentity.WorkID
+		if workKey == "" {
+			workKey = input.WorkID
+		}
+		if !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" && len(magnets) > 1 {
+			magnets = globalPatternQuality.RankCandidateMagnets(magnets, prov, targetAudio, targetSub, workKey)
+		}
 		registerSourceAudioHints(audioHints)
 		if persistable := onlyTorrentMagnets(magnets); len(persistable) > 0 && epKey != "" && !testing.Testing() && os.Getenv("ANIRIUM_E2E_CHILD") != "1" {
 			go globalEpisodeRetention.saveEpisodeMagnets(epKey, persistable)
@@ -312,11 +344,10 @@ func executePlaybackPrepare(ctx context.Context, input PlaybackPrepareRequest, a
 	}
 	swarmMu.Lock()
 	sameActiveEpisode := playbackGeneration > 0 &&
-		len(activeLinks) > 0 && (
-		(currentCatalogIdentity.WorkID != "" &&
-			currentCatalogIdentity.WorkID == input.CatalogIdentity.WorkID &&
-			requestedEpisode.Episode == input.Episode &&
-			requestedEpisode.Season == input.Season) ||
+		len(activeLinks) > 0 && ((currentCatalogIdentity.WorkID != "" &&
+		currentCatalogIdentity.WorkID == input.CatalogIdentity.WorkID &&
+		requestedEpisode.Episode == input.Episode &&
+		requestedEpisode.Season == input.Season) ||
 		(epKey != "" && currentEpisodeKey != "" && epKey == currentEpisodeKey))
 	if sameActiveEpisode {
 		seenSub := make(map[string]bool, len(externalSubtitles))

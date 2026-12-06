@@ -15,12 +15,13 @@ import (
 )
 
 var (
-	rssBracketRe    = regexp.MustCompile(`\[[^\]]*\]|\((?i:\s*(?:1080p|720p|480p|2160p|4k|web-?dl|webrip|bd|bdrip|bluray|dvdrip|hevc|x264|x265|h264|h265|10bit|8bit|aac|flac|opus|dual[\s-]*audio|multi[\s-]*sub|multisub|sub|dub|raws|batch|tri-?[áa]udio|legendado|(?:19|20)\d{2})[^)]*)\)`)
-	rssBatchRangeRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(?:ep\.?\s*|episodes?\s*)?(\d{1,4})\s*(?:-|~|to)\s*(\d{1,4})(?:\b|[\s._\-\]\)]|$)`)
-	rssSeasonEpRe   = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,4})\b`)
-	rssEpDashRe     = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:ep\.?\s*|e|-\s*)(\d{1,4})(?:v\d)?(?:\b|[\s._-]|$)`)
-	rssNoiseRe      = regexp.MustCompile(`(?i)\b(1080p|720p|480p|2160p|4k|hevc|x264|x265|h264|h265|10bit|8bit|webrip|web-dl|webdl|bluray|bdrip|dvdrip|mkv|mp4|aac|flac|opus|multisub|multi-sub|multi|dual|audio|dub|sub|vostfr|pt-br|ptbr|eng|jpn|raws|batch)\b`)
-	rssTokenRe      = regexp.MustCompile(`[\p{L}\p{N}]+`)
+	rssBracketRe      = regexp.MustCompile(`\[[^\]]*\]|\((?i:\s*(?:1080p|720p|480p|2160p|4k|web-?dl|webrip|bd|bdrip|bluray|dvdrip|hevc|x264|x265|h264|h265|10bit|8bit|aac|flac|opus|dual[\s-]*audio|multi[\s-]*sub|multisub|sub|dub|raws|batch|tri-?[áa]udio|legendado|(?:19|20)\d{2})[^)]*)\)`)
+	rssBatchRangeRe   = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(?:ep\.?\s*|episodes?\s*)?(\d{1,4})\s*(?:-|~|to)\s*(\d{1,4})(?:\b|[\s._\-\]\)]|$)`)
+	rssSeasonEpRe     = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,4})\b`)
+	rssEpDashRe       = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:episode\s*|ep\.?\s*|e|-\s*)(\d{1,4})(?:v\d)?(?:\b|[\s._-]|$)`)
+	rssNoiseRe        = regexp.MustCompile(`(?i)\b(1080p|720p|480p|2160p|4k|hevc|x264|x265|h264|h265|10bit|8bit|webrip|web-dl|webdl|bluray|bdrip|dvdrip|mkv|mp4|aac|flac|opus|multisub|multi-sub|multi|dual|audio|dub|sub|vostfr|pt-br|ptbr|eng|jpn|raws|batch)\b`)
+	rssSeasonSuffixRe = regexp.MustCompile(`(?i)(?:[\s:_-]+(?:season\s*\d+|\d+(?:st|nd|rd|th)\s+season|s\d{1,2}|part\s*\d+|cour\s*\d+))+\s*$`)
+	rssTokenRe        = regexp.MustCompile(`[\p{L}\p{N}]+`)
 )
 
 func rssTokenize(s string) []string {
@@ -118,6 +119,26 @@ func rssItemMatchesRequest(rawTitle string, query PlaybackPrepareRequest) bool {
 		}
 		if season > 0 && season != reqSeason {
 			return false
+		}
+		// When the torrent explicitly specifies S02E10 / S03E10 matching the
+		// requested season, also accept the base title without "2nd/3rd Season".
+		if season > 0 && season == reqSeason {
+			for _, c := range candidates {
+				stripped := strings.TrimSpace(rssSeasonSuffixRe.ReplaceAllString(c, ""))
+				if stripped == "" || stripped == c {
+					continue
+				}
+				toks := rssTokenize(stripped)
+				if len(toks) == 0 {
+					continue
+				}
+				sig := strings.Join(toks, " ")
+				if _, dup := seenSig[sig]; dup {
+					continue
+				}
+				seenSig[sig] = struct{}{}
+				expectedSets = append(expectedSets, toks)
+			}
 		}
 	}
 
@@ -271,8 +292,18 @@ func buildRSSSearchQueries(query PlaybackPrepareRequest) []string {
 			continue
 		}
 		addQuery(fmt.Sprintf("%s %02d", title, query.Episode))
+		addQuery(fmt.Sprintf("%s Episode %d", title, query.Episode))
+		stripped := strings.TrimSpace(rssSeasonSuffixRe.ReplaceAllString(title, ""))
+		if stripped != "" && stripped != title {
+			addQuery(fmt.Sprintf("%s S%02dE%02d", stripped, season, query.Episode))
+			addQuery(fmt.Sprintf("%s Season %d %02d", stripped, season, query.Episode))
+			addQuery(fmt.Sprintf("%s %d %02d", stripped, season, query.Episode))
+		}
 		addQuery(fmt.Sprintf("%s S%02dE%02d", title, season, query.Episode))
 		if query.AbsoluteEpisode > 0 && query.AbsoluteEpisode != query.Episode {
+			if stripped != "" && stripped != title {
+				addQuery(fmt.Sprintf("%s %02d", stripped, query.AbsoluteEpisode))
+			}
 			addQuery(fmt.Sprintf("%s %02d", title, query.AbsoluteEpisode))
 		}
 	}
@@ -290,16 +321,61 @@ func buildRSSEndpoint(templateURL, searchTerm string) string {
 	return templateURL + "?q=" + encoded
 }
 
+func rssTitleAudioHint(title string) string {
+	t := strings.ToLower(title)
+	if strings.Contains(t, "dublado") ||
+		strings.Contains(t, "pt-br") ||
+		strings.Contains(t, "ptbr") ||
+		strings.Contains(t, "portugues") ||
+		strings.Contains(t, "português") {
+		return "por"
+	}
+	if !isFrenchOnlyMultiTitle(t) && (strings.Contains(t, "multi-audio") ||
+		strings.Contains(t, "multi audio") ||
+		strings.Contains(t, ".multi.") ||
+		strings.Contains(t, " multi ") ||
+		strings.Contains(t, "[multi]") ||
+		strings.HasSuffix(t, " multi")) {
+		return "multi"
+	}
+	if strings.Contains(t, "dual-audio") ||
+		strings.Contains(t, "dual audio") ||
+		strings.Contains(t, ".dual.") ||
+		strings.Contains(t, " dual ") ||
+		strings.Contains(t, "[dual]") {
+		return "dual"
+	}
+	return ""
+}
+
 func rssTitleVarietyBonus(title string) int {
 	t := strings.ToLower(title)
 	bonus := 0
-	for _, kw := range []string{"multi", "pt-br", "ptbr", "portugues", "dual", "dub", "subsplease", "erai-raws", "toonshub", "varyg", "sub"} {
-		if strings.Contains(t, kw) {
-			bonus += 500
+	if isFrenchOnlyMultiTitle(t) {
+		bonus += 150
+	} else {
+		hint := rssTitleAudioHint(title)
+		switch hint {
+		case "por":
+			bonus += 2600
+		case "multi":
+			bonus += 2200
+			if strings.Contains(t, "toonshub") || strings.Contains(t, "varyg") || strings.Contains(t, "lbe3l") {
+				bonus += 400
+			}
+		case "dual":
+			bonus += 900
+		default:
+			if strings.Contains(t, "subsplease") || strings.Contains(t, "erai-raws") || strings.Contains(t, "multi-subs") || strings.Contains(t, "multisub") {
+				bonus += 400
+			}
 		}
 	}
-	if strings.Contains(t, "raw") && !strings.Contains(t, "erai-raws") {
-		bonus -= 200
+	if strings.Contains(t, "xvid") || strings.HasSuffix(t, ".avi") {
+		bonus -= 800
+	}
+	if (strings.Contains(t, "raw") && !strings.Contains(t, "erai-raws") && !strings.Contains(t, "tsundere-raws")) || strings.HasSuffix(t, ".ts") {
+		bonus -= 300
 	}
 	return bonus
 }
@@ -377,12 +453,15 @@ func searchRSSProvider(parent context.Context, server ProviderServer, query Play
 				if existing, exists := byHash[hash]; exists && existing.seeders >= seeders {
 					continue
 				}
+				cleanTitle := strings.TrimSpace(item.Title)
 				byHash[hash] = scored{
 					result: ProviderSearchResult{
-						Provider: server.ID,
-						Title:    strings.TrimSpace(item.Title),
-						Magnet:   magnet,
-						Seeders:  seeders,
+						Provider:        server.ID,
+						Title:           cleanTitle,
+						Magnet:          magnet,
+						Seeders:         seeders,
+						NeedsTitleMatch: true,
+						AudioLangHint:   rssTitleAudioHint(cleanTitle),
 					},
 					seeders: seeders,
 				}

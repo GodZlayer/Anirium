@@ -59,8 +59,8 @@ func newFixedPieceResourceCache(root string, budget int64) (*pieceResourceCache,
 	cache := &pieceResourceCache{root: root, budget: budget, entries: map[string]*cachedResourceEntry{}}
 	for _, sub := range []string{"completed", "incompleted"} {
 		subDir := filepath.Join(root, sub)
-		_ = filepath.Walk(subDir, func(p string, info os.FileInfo, err error) error {
-			if err != nil || info == nil || info.IsDir() {
+		_ = filepath.WalkDir(subDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d == nil || d.IsDir() {
 				return nil
 			}
 			rel, relErr := filepath.Rel(root, p)
@@ -69,6 +69,10 @@ func newFixedPieceResourceCache(root string, budget int64) (*pieceResourceCache,
 			}
 			name := filepath.ToSlash(rel)
 			if !pieceResourceName.MatchString(name) {
+				return nil
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil {
 				return nil
 			}
 			cache.clock++

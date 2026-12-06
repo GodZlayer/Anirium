@@ -6,8 +6,47 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var validSiteLanguageCodeRe = regexp.MustCompile(`^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$`)
+
+func sanitizeSiteLanguages(raw []SiteLanguageSpec) ([]SiteLanguageSpec, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 64 {
+		raw = raw[:64]
+	}
+	clean := make([]SiteLanguageSpec, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, spec := range raw {
+		code := strings.TrimSpace(spec.Code)
+		if code == "" {
+			continue
+		}
+		if len(code) > 32 || !validSiteLanguageCodeRe.MatchString(code) {
+			return nil, fmt.Errorf("invalid site language code")
+		}
+		lower := strings.ToLower(code)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		label := strings.TrimSpace(spec.Label)
+		title := strings.TrimSpace(spec.TranslatedTitle)
+		if len([]rune(label)) > 64 || len([]rune(title)) > 120 || strings.ContainsAny(label+title, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid site language label")
+		}
+		clean = append(clean, SiteLanguageSpec{
+			Code:            code,
+			Label:           label,
+			TranslatedTitle: title,
+		})
+	}
+	return clean, nil
+}
 
 func decodeVariantQuality(values url.Values) (string, error) {
 	for key := range values {
@@ -57,6 +96,15 @@ func decodePlaybackPrepare(body io.Reader) (PlaybackPrepareRequest, error) {
 		cleanAliases = append(cleanAliases, alias)
 	}
 	input.Aliases = cleanAliases
+	cleanSiteLangs, siteLangErr := sanitizeSiteLanguages(input.SiteLanguages)
+	if siteLangErr != nil {
+		return input, siteLangErr
+	}
+	input.SiteLanguages = cleanSiteLangs
+	input.ActiveLocale = strings.TrimSpace(input.ActiveLocale)
+	if input.ActiveLocale != "" && (len(input.ActiveLocale) > 32 || !validSiteLanguageCodeRe.MatchString(input.ActiveLocale)) {
+		return input, fmt.Errorf("invalid active locale")
+	}
 	if len(input.Token) > 8192 || len(input.DeviceID) > 256 {
 		return input, fmt.Errorf("invalid credential size")
 	}
